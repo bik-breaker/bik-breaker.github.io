@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://*.ts.net:8700; media-src 'self' blob:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#071630">
+<meta name="color-scheme" content="dark">
+<title>bik-breaker</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="favicon.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="bb bb-shell">
+  <main class="bb-app">
+    <header class="bb-top">
+      <button class="bb-title" id="bb-title" type="button" aria-label="Sorties"><span id="bb-title-text">New sortie</span></button>
+      <i class="bb-dot" id="bb-dot" data-contact="unknown" role="img" aria-label="Contact unknown"></i>
+    </header>
+
+    <aside class="bb-rail" id="bb-rail" aria-label="Sorties">
+      <button class="bb-new" type="button" data-new>NEW SORTIE</button>
+      <ol class="bb-cards" data-cards></ol>
+      <div class="bb-railfoot">
+        <section class="bb-laptop" id="bb-laptop" aria-label="Your laptop"></section>
+        <button class="bb-chip" type="button" data-pretrip>PRE-TRIP</button>
+      </div>
+    </aside>
+
+    <section class="bb-stage" id="bb-stage">
+      <ol class="bb-log" id="bb-log" aria-label="This sortie"></ol>
+      <button class="bb-chip bb-latest" id="bb-latest" type="button" hidden>LATEST</button>
+    </section>
+
+    <div class="bb-capwrap">
+      <div class="bb-typed" id="bb-typed" hidden>
+        <textarea id="bb-text" rows="1" enterkeyhint="send" maxlength="4000" placeholder="Type it…" aria-label="Type your message"></textarea>
+      </div>
+      <div class="bb-cap" id="bb-cap" role="status" aria-live="polite">
+        <b class="bb-word" id="bb-word">READY</b>
+        <span class="bb-sub" id="bb-sub"></span>
+        <button class="bb-more" id="bb-more" type="button" hidden>MORE</button>
+      </div>
+    </div>
+
+    <button class="bb-lens" id="bb-lens" type="button" data-state="rest" data-contact="unknown" data-led="off"
+            aria-describedby="bb-word bb-sub" aria-label="Hold to talk to HOME. Tap to lock the mic.">
+      <span class="bb-visor-box">
+        <span class="bb-shellrim"></span>
+        <span class="bb-frame">
+          <span class="bb-visor"><span class="bb-photo"></span></span>
+        </span>
+        <span class="bb-glass">
+          <span class="bb-scrim"></span>
+          <svg class="bb-scale" aria-hidden="true"></svg>
+          <span class="bb-orbit">
+            <span class="bb-num" style="--t:0">0</span><span class="bb-num" style="--t:.3333">10</span>
+            <span class="bb-num" style="--t:.6667">20</span><span class="bb-num" style="--t:1">30</span>
+            <span class="bb-marks"></span><span class="bb-pings"></span>
+            <span class="bb-arm"><span class="bb-tail"></span><span class="bb-drop"></span></span>
+          </span>
+          <b class="bb-secs" aria-hidden="true"></b>
+          <b class="bb-action" hidden></b>
+          <span class="bb-sheen"></span>
+        </span>
+        <svg class="bb-fuse" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <path pathLength="1" d="M2 46C4 10 24 0 50 0C76 0 96 10 98 46C100 72 94 88 84 92C74 96 64 90 58 86C54 80 46 80 42 86C36 90 26 96 16 92C6 88 0 72 2 46Z"/></svg>
+        <svg class="bb-x" viewBox="0 0 100 64" preserveAspectRatio="none" aria-hidden="true">
+          <path pathLength="1" d="M10 8 90 56"/><path pathLength="1" d="M90 8 10 56"/></svg>
+        <svg class="bb-mask" viewBox="0 0 120 90" aria-hidden="true">
+          <path d="M60 4C84 4 104 14 110 34C114 52 100 76 74 86C66 89 54 89 46 86C20 76 6 52 10 34C16 14 36 4 60 4Z" fill="#28313C"/>
+          <path d="M36 12C46 8 74 8 84 12" stroke="#3D4A59" stroke-width="3" fill="none" stroke-linecap="round"/>
+          <circle class="bb-ring" cx="60" cy="50" r="13"/>
+          <circle class="bb-led" cx="60" cy="50" r="7"/>
+          <path class="bb-slash" d="M52 58 68 42"/>
+          <rect x="50" y="80" width="20" height="10" rx="3" fill="#0F1720"/></svg>
+      </span>
+    </button>
+
+    <nav class="bb-chips" aria-label="Sorties and setup">
+      <button class="bb-chip" type="button" data-sorties>SORTIES</button>
+      <button class="bb-chip bb-leave" id="bb-leave" type="button" hidden>LEAVE IT</button>
+      <button class="bb-chip" type="button" data-pretrip>PRE-TRIP</button>
+    </nav>
+  </main>
+
+  <dialog class="bb-sheet" id="bb-sorties" closedby="any" aria-label="Sorties">
+    <header class="bb-sheethead"><b>SORTIES</b><button class="bb-chip" type="button" data-close>CLOSE</button></header>
+    <button class="bb-new" type="button" data-new>NEW SORTIE</button>
+    <ol class="bb-cards" data-cards></ol>
+  </dialog>
+
+  <dialog class="bb-sheet bb-box" id="bb-box" closedby="any" aria-label="Black box">
+    <header class="bb-sheethead"><b>BLACK BOX</b><button class="bb-chip" type="button" data-close>CLOSE</button></header>
+    <div id="bb-box-body"></div>
+  </dialog>
+
+  <dialog class="bb-sheet" id="bb-pretrip" closedby="any" aria-label="Pre-trip">
+    <header class="bb-sheethead"><b>PRE-TRIP</b><button class="bb-chip" type="button" data-close>CLOSE</button></header>
+    <ul class="bb-checks" id="bb-checks"></ul>
+    <footer class="bb-pfoot"><a href="#reset" id="bb-reset">Reset this app's offline copy</a></footer>
+  </dialog>
+
+  <audio id="bb-voice" preload="none"></audio>
+</div>
+</body>
+</html>
