@@ -55,6 +55,7 @@ const S = {
   waited: new Map(), cold: new Set(), coldStart: new Set(), away: new Set(), pending: null, booted: false,
 };
 let F = null;                                                     // the one live flight
+const live = f => !!f && f === F && !f.signal.aborted;            // only the live call may touch the glass
 
 // ── The flight harness: one call, one end() that kills everything it started ──
 function newFlight(kind){
@@ -137,6 +138,7 @@ function contact(res){
   lens.dataset.contact = dot.dataset.contact = S.contact;
   dot.setAttribute('aria-label', res.ok ? `Contact: ${callsign()} is up` : 'No contact');
   if (res.ok && was !== 'up') sheenOnce();
+  if (res.ok && !S.booted && !S.loadingSky && !F && lens.dataset.state === 'rest') loadSky();
   return res;
 }
 function sheenOnce(){
@@ -180,25 +182,45 @@ const FAULTS = {
   'NO VOICE': { level: 'none', line: 'Read it, or tap to try again.', action: 'TAP TO HEAR' },
   'TAP TO HEAR': { level: 'none', line: '', action: '▶ TAP TO HEAR' },
   '{HOME}:away': { level: 'none', line: 'answered while you were away', action: 'TAP TO HEAR' },
+  'NOT PAIRED:badkey': { level: 'warn', line: "That setup code's key didn't match the laptop. Make a new code on the Mac.", action: 'OPEN PRE-TRIP' },
+  'NO CONTACT:pairing': { level: 'caution', line: "Couldn't reach the laptop to check the setup code. Scan it again once the laptop is up.", action: 'TRY AGAIN' },
+  "DIDN'T CATCH THAT:slow": { level: 'caution', line: 'The laptop took too long to hear it. Your words are kept.', action: 'SEND IT AGAIN' },
 };
 function fault(f, word, why){
-  if (f){ f.landed = true; f.hb?.abort(); f.arm?.pause(); f.lock?.release().catch(() => {}); f.lock = null; f.wantsLock = false; }
+  if (f && (f.left || f !== F)) return leftOutcome(f, null);        // a call he left, or an old one, never takes the glass
+  if (f){ f.landed = true; f.hb?.abort(); f.arm?.pause(); releaseWake(f); }
   const spec = FAULTS[word + (why ? ':' + why : '')] ?? FAULTS[word];
   S.fault = { word, why, spec, f };
   lens.dataset.fault = spec.level === 'none' ? 'none' : spec.level;
   setState('fault'); caption(word, spec.line, 0, spec.level === 'none' ? '' : spec.level);
   if (spec.more) moreBtn.hidden = false;
   glassAction(spec.action); leaveIt.hidden = true;
-  if (f?.take && !f.sent){ S.fault.resend = true; glassAction('SEND IT AGAIN'); }   // the take is held, not lost
+  if (f?.take && !f.sent && word !== 'NOT PAIRED'){ S.fault.resend = true; glassAction('SEND IT AGAIN'); }   // the take is held, not lost
   led(spec.mute ? 'mute' : 'off');
   if (f?.visibleAtSend && !document.hidden){ buzz([30, 60, 30]); if (spec.tone) unable(); }
+  if (!f && ['NO CONTACT', 'NO SIGNAL'].includes(word) && why !== 'pairing') retryLater(word);
+}
+function retryLater(word){                                         // no contact at rest: look again at 5/10/20/60 s while he can see it
+  APP.clear(S.retryT);
+  const n = S.retryN = (S.retryN || 0) + 1;
+  if (n > 4) return;
+  S.retryT = APP.after([5, 10, 20, 60][n - 1] * 1000, () => { if (!document.hidden && S.fault?.word === word && !S.fault.f) checkIn(); });
+}
+function leftOutcome(f, reply){                                    // after LEAVE IT (or from an old call) it all lands quietly in the log
+  if (S.leftFlight === f) S.leftFlight = null;
+  if (reply) landQuiet(f, reply);
+  else { unanswered(f); f.end('left'); }
+  if (lens.dataset.state === 'rest') stateWords();
 }
 function clearFault(){ S.fault = null; lens.removeAttribute('data-fault'); led('off'); setState('rest'); }
 async function runFaultAction(){
   const fl = S.fault; if (!fl) return;
   const act = fl.spec.action;
-  if (fl.resend && !fl.f.signal.aborted){ const f = fl.f; clearFault(); F = f; setState('copying'); return fireMicEnded(f); }
-  if (act === 'TRY AGAIN'){ clearFault(); caption('READY', 'checking on {home}…'); return checkIn(); }
+  if (fl.resend && !fl.f.signal.aborted){ const f = fl.f; clearFault(); F = f; f.landed = false; setState('copying'); return fireMicEnded(f); }
+  if (act === 'TRY AGAIN'){
+    if (fl.f?.sent && fl.f.sid && !fl.f.signal.aborted){             // a question is out there: go and find its answer
+      const f = fl.f; clearFault(); F = f; f.landed = false; setState('wait'); return afterNetFail(f, 0, true); }
+    clearFault(); S.retryN = 0; caption('READY', 'checking on {home}…'); return checkIn(); }
   if (act === 'OPEN PRE-TRIP') return openPretrip();
   if (act === 'TYPE IT'){ clearFault(); return setTyped(true); }
   if (act === 'SEND WHEN BACK') return;                            // it goes by itself on `online`
@@ -237,6 +259,7 @@ on(lens, 'pointermove', e => { if (!F || F.kind !== 'call' || !['opening', 'hot'
   lens.toggleAttribute('data-scratch', F.scratch); });
 on(lens, 'pointerup', up);
 on(lens, 'pointercancel', () => { lens.removeAttribute('data-down');
+  APP.clear(S.breakT); APP.clear(S.faultT); S.faultT = null; S.downAt = null;   // a back gesture or the fold mid-hold starts nothing
   if (F?.kind === 'call' && !F.locked && ['opening', 'hot'].includes(lens.dataset.state)) scratch(F, 'SCRATCHED', 'Interrupted. Nothing was sent.'); });
 on(lens, 'contextmenu', e => e.preventDefault());
 on(lens, 'click', e => e.preventDefault());
@@ -254,6 +277,7 @@ function lockMic(f){ f.locked = true; buzz([12, 40, 12]); lens.toggleAttribute('
   if (lens.dataset.state === 'hot') setState('locked');            // LOCKED shows only once the mic is really open
   f.idle = f.after(LOCK_IDLE, () => { if (!f.spoke) scratch(f, "DIDN'T CATCH THAT", 'Nothing was sent.'); }); }
 function scratch(f, word, line){
+  if (f && f !== F){ f.end('old'); return; }                         // an old call never takes the glass
   f?.end('scratch'); if (f === F) F = null;
   setFlood('none'); led('off'); buzz([6]);
   setState('rest'); caption(word, line, 2000);
@@ -275,10 +299,11 @@ async function openMic(f){
   f.rec.ondataavailable = e => e.data.size && f.chunks.push(e.data);
   f.rec.onstop = () => fireMicEnded(f);
   f.rec.start(250); f.startedAt = Date.now();
+  f.after(110000, () => endTake(f));                                // the laptop hears up to 2 minutes
   setFlood('gold');
   setState(f.locked ? 'locked' : 'hot'); led('hot'); buzz([12]);
   if (f.tapSend){ f.tapSend = false; return endTake(f); }          // he tapped again before the mic opened
-  if (f.released) return f.locked ? null : endTake(f);
+  if (f.released) return endTake(f);
   level(f);
 }
 function micOff(f, missing){
@@ -344,11 +369,18 @@ async function fireMicEnded(f){
   f.take = take;                                                   // kept for SAY AGAIN until it is heard
   if (!navigator.onLine) return fault(f, 'NO SIGNAL');
   let res, got = {};
+  const cap = Math.max(COPY_CAP, 15000 + 1.2 * (Date.now() - (f.startedAt || Date.now())));   // longer takes take longer to hear
   try {
     res = await fetch(`${API}/api/hear`, { method: 'POST', headers: hdr({ 'Content-Type': take.type || 'audio/webm' }), body: take,
-      signal: AbortSignal.any([f.signal, AbortSignal.timeout(COPY_CAP)]) });
+      signal: AbortSignal.any([f.signal, AbortSignal.timeout(cap)]) });
     got = await res.json().catch(() => ({}));
-  } catch { if (!f.signal.aborted){ const p = await probe(); contact(p); noContact(f, p); } return; }
+  } catch (e) {
+    if (f.signal.aborted) return;
+    const p = await probe(); contact(p);
+    if (p.ok && e.name === 'TimeoutError') return fault(f, "DIDN'T CATCH THAT", 'slow');
+    return noContact(f, p);
+  }
+  if (f.signal.aborted) return;
   if (res.status === 401) return fault(f, 'NOT PAIRED');
   if (res.status === 413) return scratch(f, 'TOO LONG', 'Say it in pieces.');
   if (res.status >= 500){ S.voiceDown = true; return scratch(f, "DIDN'T CATCH THAT", 'Voice to text is down on the laptop. Type it, or try again.'); }
@@ -373,7 +405,8 @@ async function send(f, text, heard){
   let res, body = {};
   try {
     if (!S.sid){ const s = await api('/api/sessions', { method: 'POST', body: '{}' }); S.sid = s.id; S.bySid.set(s.id, []); S.sessions.unshift({ ...s, count: 0 }); titleText.textContent = s.title; }
-    res = await fetch(`${API}/api/sessions/${S.sid}/say`, { method: 'POST',
+    f.sid = S.sid;
+    res = await fetch(`${API}/api/sessions/${f.sid}/say`, { method: 'POST',
       headers: hdr({ 'Content-Type': 'application/json' }), body: JSON.stringify({ text: f.sent, ...(heard ? { heard } : {}) }) });
     body = await res.json().catch(() => ({}));
   } catch (e) {
@@ -383,13 +416,15 @@ async function send(f, text, heard){
   if (f.signal.aborted && !f.left) return;                          // pagehide etc: the next open reconciles
   if (res.status === 401) return fault(f, 'NOT PAIRED');
   if (body.user) settleUser(body.user);
-  const sess = S.sessions.find(x => x.id === S.sid);
-  if (sess?.title === 'New session' && body.user){ sess.title = body.user.content.slice(0, 48); titleText.textContent = sess.title; }
-  if (res.status === 502){ markUnanswered(f.sent); return fault(f, 'UNABLE', /refused|10061/i.test(body.error || '') ? 'updating' : 'other'); }
-  if (!res.ok || !body.reply){ markUnanswered(f.sent); return fault(f, 'UNABLE', 'other'); }
-  f.left ? landQuiet(f, body.reply) : land(f, body.reply);
+  const sess = S.sessions.find(x => x.id === f.sid);
+  if (sess?.title === 'New session' && body.user){ sess.title = body.user.content.slice(0, 48); if (S.sid === f.sid) titleText.textContent = sess.title; }
+  if (res.status === 502){ unanswered(f); return fault(f, 'UNABLE', /refused|10061/i.test(body.error || '') ? 'updating' : 'other'); }
+  if (!res.ok || !body.reply){ unanswered(f); return fault(f, 'UNABLE', 'other'); }
+  land(f, body.reply);
 }
+function unanswered(f){ if (f.sent && f.sid === S.sid) markUnanswered(f.sent); }
 function subAtSend(f){
+  if (f && f !== F) return;
   if (BAND.n >= 5) sub(`{home} is thinking · usually ${band(BAND.p25)}–${band(BAND.p75)} s`);
   else if (BAND.n > 0) sub(`learning your laptop · ${BAND.n} of 5`);
   else sub('{home} is thinking');
@@ -451,59 +486,81 @@ function ping(f, t, ok){
 }
 async function holdWake(f){
   f.wantsLock = true;
-  try { f.lock = await navigator.wakeLock?.request('screen'); if (f.signal.aborted && !f.left) f.lock?.release(); } catch {}
+  try {
+    const lock = await navigator.wakeLock?.request('screen'); if (!lock) return;
+    if (!f.wantsLock){ lock.release().catch(() => {}); return; }
+    f.lock = lock; lock.addEventListener('release', () => { if (f.lock === lock) f.lock = null; });   // hidden: Chrome drops it
+  } catch {}
 }
-async function afterNetFail(f){
-  f.lost = true; caption('LOST CONTACT', 'The laptop stopped answering. If it was mid-answer, the answer will be waiting.', 0, 'caution');
-  for (const wait of [5, 10, 20, 60, 60, 60, 60, 60]){
+function releaseWake(f){ f.wantsLock = false; f.lock?.release().catch(() => {}); f.lock = null; }
+async function afterNetFail(f, firstWait = 5, resumed = false){
+  if (live(f)){
+    f.lost = !resumed;
+    if (resumed) caption('STAND BY', 'checking with {home}…');
+    else caption('LOST CONTACT', 'The laptop stopped answering. If it was mid-answer, the answer will be waiting.', 0, 'caution');
+  }
+  for (const wait of [firstWait, 10, 20, 60, 60, 60, 60, 60]){
     await sleep(wait * 1000, f.signal);
     if (f.signal.aborted) return;
     while (document.hidden){ await sleep(1000, f.signal); if (f.signal.aborted) return; }
     const p = await probe(); contact(p);
     if (!p.ok) continue;
-    if (!S.sid) return fault(f, 'NO CONTACT', 'not-stored');
-    let r; try { r = await reconcile(S.sid, f.sent); } catch { continue; }
+    if (!f.sid) return fault(f, 'NO CONTACT', 'not-stored');
+    let r; try { r = await reconcile(f.sid, f.sent); } catch { continue; }
     if (r.state === 'answered') return land(f, r.reply);
-    if (r.state === 'failed'){ markUnanswered(f.sent); return fault(f, 'UNABLE', 'other'); }
+    if (r.state === 'failed'){ unanswered(f); return fault(f, 'UNABLE', 'other'); }
     if (r.state === 'not-stored') return fault(f, 'NO CONTACT', 'not-stored');
-    f.lost = false; subAtSend(f);                                   // still thinking: keep waiting
+    if (live(f)){ f.lost = false; subAtSend(f); }                    // still thinking: keep waiting
   }
   fault(f, 'NO CONTACT', 'timeout');
 }
-// Never lose an answer, never send a duplicate.
+// Never lose an answer, never send a duplicate. Each answer names its question (reply_to),
+// so two questions in flight can't swap answers; rows from before reply_to pair by order.
 async function reconcile(sid, sent){
-  const m = await api(`/api/sessions/${sid}/messages`), u = m.findLast(x => x.role === 'user');
+  const m = await api(`/api/sessions/${sid}/messages`), u = m.findLast(x => x.role === 'user' && x.content === (sent || '').trim());
   S.bySid.set(sid, m);
-  if (!u || u.content !== (sent || '').trim()) return { state: 'not-stored' };
-  const r = m.find(x => x.role === 'assistant' && x.id > u.id);
-  return r ? { state: 'answered', reply: r } : { state: u.error ? 'failed' : 'still-thinking' };
+  if (!u) return { state: 'not-stored' };
+  const r = answerTo(m, u);
+  return r ? { state: 'answered', reply: r } : { state: u.error ? 'failed' : 'still-thinking', u };
 }
-async function watchPending(f, text, since){                       // the laptop is still on it: show the wait, poll for the answer
-  f.sent = text; f.sentAt = since; f.scale = scaleMs(); f.visibleAtSend = !document.hidden;
+const answerTo = (m, u) => m.find(x => x.role === 'assistant' && x.reply_to === u.id)
+  ?? (m.some(x => x.reply_to != null) ? null : m.find(x => x.role === 'assistant' && x.id > u.id));
+async function watchPending(f, text, since, sid = S.sid){          // the laptop is still on it: show the wait, poll for the answer
+  f.sent = text; f.sid = sid; f.sentAt = since; f.scale = scaleMs(); f.visibleAtSend = !document.hidden;
   setState('wait'); paintScale(f); subAtSend(f); startArm(f); tick(f); heartbeat(f); holdWake(f);
   while (!f.signal.aborted){
     await sleep(5000, f.signal); if (f.signal.aborted) return;
-    let r; try { r = await reconcile(S.sid, text); } catch { continue; }
+    let r; try { r = await reconcile(sid, text); } catch { continue; }
     if (r.state === 'answered') return land(f, r.reply);
-    if (r.state === 'failed'){ renderLog(); return fault(f, 'UNABLE', 'other'); }
-    if (r.state === 'not-stored'){ f.end('gone'); F = null; setState('rest'); return; }
+    if (r.state === 'failed' || Date.now() - since > 330000){        // the laptop gives up at 300 s; so does the glass
+      if (live(f)) renderLog(); unanswered(f); return fault(f, 'UNABLE', 'other'); }
+    if (r.state === 'not-stored'){ f.end('gone'); if (F === f){ F = null; setState('rest'); } return; }
   }
 }
 async function sayAgain(text){
-  if (!text) return clearFault();
-  F?.end('say again'); F = newFlight('call');
+  if (!text || !['rest', 'fault'].includes(lens.dataset.state)) return;   // one call at a time
+  F?.end('say again'); const f = F = newFlight('call'); f.visibleAtSend = !document.hidden;
+  clearFault(); setState('wait'); caption('STAND BY', 'checking with {home}…');
   if (S.sid){
     try {
       const r = await reconcile(S.sid, text);
-      if (r.state === 'answered'){ F.sent = text; F.scale = scaleMs(); renderLog(); return land(F, r.reply, true); }
-      if (r.state === 'still-thinking') return watchPending(F, text, Date.now());
-    } catch (e) { if (e.status === 401) return fault(F, 'NOT PAIRED'); const p = await probe(); contact(p); if (!p.ok) return noContact(F, p); }
+      if (!live(f)) return;
+      if (r.state === 'answered'){ f.sent = text; f.sid = S.sid; f.scale = scaleMs(); renderLog(); return land(f, r.reply, true); }
+      if (r.state === 'still-thinking') return watchPending(f, text, when(r.u.created_at));
+    } catch (e) {
+      if (!live(f)) return;
+      if (e.status === 401) return fault(f, 'NOT PAIRED');
+      const p = await probe(); contact(p);
+      if (!live(f)) return;
+      if (!p.ok) return noContact(f, p);
+    }
   }
-  send(F, text, null);
+  send(f, text, null);
 }
 
 // ── The return: the hand stops dead, blue falls, the voice comes home ──
 function land(f, reply, away = false){
+  if (f.left || f !== F) return leftOutcome(f, reply);
   f.landed = true; f.hb?.abort(); f.arm?.pause(); led('off'); leaveIt.hidden = true;
   const sc = f.scale, waited = away ? reply.ms : Date.now() - f.sentAt;
   secs.textContent = Math.round(waited / 1000);                    // what he lived, frozen
@@ -530,24 +587,23 @@ function land(f, reply, away = false){
   inbound(f, reply);
 }
 function landQuiet(f, reply){                                       // after LEAVE IT: it lands in the log, no show
-  S.leftFlight = null;
   storeReply(reply); SKY.landed(reply, Math.min(reply.ms, scaleMs()) / scaleMs()); learn();
-  S.away.add(reply.id); addRow(reply, { fresh: true }); S.lastReply = reply;
+  S.away.add(reply.id); if (reply.session_id === S.sid) addRow(reply, { fresh: true }); S.lastReply = reply;
   f.end('left, landed');
   if (lens.dataset.state === 'rest') stateWords();
 }
 async function inbound(f, reply){
   let sp = null;
   try { sp = await fetchSpeech(reply.id, f.signal); } catch {}
-  if (f.signal.aborted) return;
-  if (!sp){ fault(null, 'NO VOICE'); S.fault.reply = reply; return; }
-  f.env = sp.env; voice.src = sp.url;
+  if (!live(f)) return;
+  if (!sp){ releaseWake(f); fault(null, 'NO VOICE'); S.fault.reply = reply; return; }
+  f.env = sp.env; voice.src = sp.url; S.voiceFlight = f;
   try { navigator.mediaSession.metadata = new MediaMetadata({ title: callsign(), artist: 'bik-breaker',
     artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] }); } catch {}   // never the reply text
   if (document.hidden){ f.deferred = { reply, at: Date.now() }; notifyAway(reply); return; }
   doubleClick();
-  f.after(110, () => voice.play().then(() => { if (f.signal.aborted) return; setState('speaking'); drawDeckline(f); })
-    .catch(() => { fault(null, 'TAP TO HEAR'); S.fault.reply = reply; }));
+  f.after(110, () => voice.play().then(() => { if (!live(f)) return; setState('speaking'); drawDeckline(f); })
+    .catch(() => { if (!live(f)) return; releaseWake(f); fault(null, 'TAP TO HEAR'); S.fault.reply = reply; }));
 }
 function notifyAway(reply){
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
@@ -556,12 +612,18 @@ function notifyAway(reply){
     body: `${w ? Math.round(w / 1000) + ' s · ' : ''}tap to hear`, badge: 'badge-96.png', icon: 'icon-192.png', tag: 'bb-reply' })).catch(() => {});
 }
 on(voice, 'ended', () => {
-  if (!F) return;
-  const f = F; cancelAnimationFrame(f.raf); f.raf = 0; f.canvas?.remove(); f.canvas = null;
+  const f = S.voiceFlight; S.voiceFlight = null;
+  if (!live(f)) return;                                             // only the call that started this voice settles the glass
+  cancelAnimationFrame(f.raf); f.raf = 0; f.canvas?.remove(); f.canvas = null;
   setFlood('settle'); setState('rest');
   f.after(700, () => { if (lens.dataset.flood === 'settle') setFlood('none'); });   // blue has drained up: clear the glass
   f.after(10000, () => { f.end('done'); if (F === f) F = null; });   // the wake lock goes with it
+  if (!S.booted) APP.after(800, () => { if (!S.booted && lens.dataset.state === 'rest') loadSky(); });   // first contact came mid-call
 });
+function hushVoice(){                                              // stop home mid-sentence and go back to rest
+  stopVoice();
+  if (['speaking', 'inbound'].includes(lens.dataset.state)){ F?.end('hush'); F = null; setFlood('none'); setState('rest'); }
+}
 function togglePause(){ if (voice.paused){ voice.play().catch(() => {}); caption('{HOME}'); } else { voice.pause(); caption('{HOME}', 'paused · tap to go on'); } }
 function stopVoice(){ try { voice.pause(); } catch {} voice.removeAttribute('src'); voice.load(); }
 async function hear(reply){                                        // tap a reply: hear it again
@@ -571,10 +633,10 @@ async function hear(reply){                                        // tap a repl
   const row = log.querySelector(`[data-id="${reply.id}"]`); row?.toggleAttribute('data-hearing', true);
   f.after(60000, () => row?.removeAttribute('data-hearing'));
   let sp; try { sp = await fetchSpeech(reply.id, f.signal); } catch {}
-  if (f.signal.aborted) return;
+  if (!live(f)) return;
   if (!sp){ row?.removeAttribute('data-hearing'); fault(null, 'NO VOICE'); S.fault.reply = reply; return; }
-  f.env = sp.env; voice.src = sp.url; setFlood('sky');
-  voice.play().then(() => { if (f.signal.aborted) return; setState('speaking'); drawDeckline(f); })
+  f.env = sp.env; voice.src = sp.url; S.voiceFlight = f; setFlood('sky');
+  voice.play().then(() => { if (!live(f)) return; setState('speaking'); drawDeckline(f); })
     .catch(() => { fault(null, 'TAP TO HEAR'); S.fault.reply = reply; });
   voice.addEventListener('ended', () => row?.removeAttribute('data-hearing'), { once: true });
 }
@@ -583,7 +645,7 @@ async function hear(reply){                                        // tap a repl
 const SPEECH = new Map();
 async function fetchSpeech(id, signal){
   if (SPEECH.has(id)){ const v = SPEECH.get(id); SPEECH.delete(id); SPEECH.set(id, v); return v; }
-  const r = await fetch(`${API}/api/messages/${id}/speech`, { headers: hdr(), signal });
+  const r = await fetch(`${API}/api/messages/${id}/speech`, { headers: hdr(), signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
   if (!r.ok) throw new Error(`speech ${r.status}`);
   const buf = await r.arrayBuffer();
   const v = { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), env: wavEnvelope(buf) };
@@ -778,6 +840,7 @@ function rowFor(m){
 }
 function renderMeta(id){ const li = log.querySelector(`.bb-a[data-id="${id}"] .bb-meta span`); const m = allMessages().find(x => x.id === id); if (li && m) li.textContent = metaText(m); }
 function addRow(m, { fresh } = {}){
+  if (m.id && log.querySelector(`.bb-row[data-id="${m.id}"]`)) return;
   log.querySelector('.bb-empty')?.remove();
   log.prepend(rowFor(m));
   latestChip();
@@ -789,8 +852,8 @@ function latestChip(){
   const chip = el('button', 'bb-chip bb-boxchip', 'BLACK BOX ▸'); chip.type = 'button'; chip.dataset.box = newest.dataset.id;
   newest.querySelector('.bb-meta').append(chip);
 }
-function markUnanswered(text){
-  const q = [...log.querySelectorAll('.bb-q')].find(r => r.textContent === text) || log.querySelector('.bb-q');
+function markUnanswered(target){                                   // a row, or the newest question with this text
+  const q = target instanceof Element ? target : [...log.querySelectorAll('.bb-q')].find(r => r.firstChild?.textContent === target);
   if (!q || q.classList.contains('unanswered')) return;
   q.classList.add('unanswered');
   const meta = el('div', 'bb-meta'); meta.append(el('span', '', 'UNANSWERED'));
@@ -799,21 +862,21 @@ function markUnanswered(text){
 }
 function renderLog(){
   const msgs = S.sid ? (S.bySid.get(S.sid) || []) : [];
-  const rows = [];
-  msgs.forEach((m, i) => {
-    rows.push(rowFor(m));
-    const next = msgs[i + 1];
-    if (m.role === 'user' && (m.error || (next && next.role === 'user'))) rows.at(-1).dataset.unanswered = '';
-  });
-  log.replaceChildren(...rows.reverse());
-  log.querySelectorAll('[data-unanswered]').forEach(q => { q.removeAttribute('data-unanswered'); markUnanswered(q.textContent); });
+  const replied = new Set(msgs.filter(m => m.role === 'assistant' && m.reply_to).map(m => m.reply_to));
+  const isAnswered = (m, i) => replied.has(m.id) || (msgs[i + 1]?.role === 'assistant' && msgs[i + 1].reply_to == null);
+  const lost = new Set(); let later = false;                          // unanswered = it failed, or the laptop answered a later one
+  for (let i = msgs.length - 1; i >= 0; i--){ const m = msgs[i]; if (m.role !== 'user') continue;
+    if (isAnswered(m, i)) later = true; else if (m.error || later) lost.add(m.id); }
+  const rows = msgs.map(rowFor);
+  log.replaceChildren(...rows.slice().reverse());
+  rows.forEach((r, i) => { if (lost.has(msgs[i].id)) markUnanswered(r); });
   if (!msgs.length) log.append(el('p', 'bb-empty', S.sid ? '' : words('A new sortie. Hold the visor and talk to {home}.')));
   latestChip();
   const s = S.sessions.find(x => x.id === S.sid);
   titleText.textContent = s ? s.title : 'New sortie';
 }
 on(log, 'click', e => {
-  const again = e.target.closest('[data-again]'); if (again){ e.stopPropagation(); return sayAgain(again.closest('.bb-q').firstChild.textContent); }
+  const again = e.target.closest('[data-again]'); if (again){ e.stopPropagation(); return sayAgain(again.closest('.bb-q').firstChild.textContent); }   // sayAgain keeps one call at a time
   const chip = e.target.closest('[data-box]'); if (chip) return openBox(+chip.dataset.box);
   const row = e.target.closest('.bb-a'); if (!row || S.heldRow) return;
   if (getSelection()?.toString()) return;
@@ -842,14 +905,18 @@ function setTyped(onOff){
   if (lens.dataset.state === 'rest') stateWords();
 }
 function sendTyped(){
+  if (!['rest', 'fault', 'speaking'].includes(lens.dataset.state)) return;   // one call at a time
   const text = textBox.value.trim(); if (!text){ textBox.focus(); return; }
   if (!API || !TOKEN) return fault(null, 'NOT PAIRED', 'new');
-  textBox.value = ''; F?.end('typed'); F = newFlight('call'); ac();
+  hushVoice(); textBox.value = ''; S.fault = null; F?.end('typed'); F = newFlight('call'); ac();
   if (!navigator.onLine){ S.held = text; return fault(F, 'NO SIGNAL', 'held'); }
   send(F, text, null);
 }
 on(textBox, 'keydown', e => { if (e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); sendTyped(); } });
-on(window, 'online', () => { if (S.held && S.fault?.why === 'held'){ const t = S.held; S.held = null; clearFault(); F = newFlight('call'); send(F, t, null); } });
+on(window, 'online', () => {
+  if (S.held && S.fault?.why === 'held'){ const t = S.held; S.held = null; clearFault(); F?.end('online'); F = newFlight('call'); return send(F, t, null); }
+  if (!F && ['NO CONTACT', 'NO SIGNAL'].includes(S.fault?.word)){ S.retryN = 0; checkIn(); }
+});
 on(moreBtn, 'click', () => { if (S.fault?.spec.more){ sub(S.fault.spec.more); moreBtn.hidden = true; } });
 
 // ── SORTIES ───────────────────────────────────────────────────
@@ -900,7 +967,7 @@ async function fillCard(li){
 function openSorties(){ if (isInner()) return; renderSorties(); sortiesSheet.showModal(); }
 async function pickSortie(sid){
   if (['wait', 'copying', 'inbound', 'hot', 'locked', 'opening'].includes(lens.dataset.state)) return;
-  S.sid = sid; stopVoice();
+  S.sid = sid; hushVoice();
   if (sid && !S.bySid.has(sid)){ try { S.bySid.set(sid, await api(`/api/sessions/${sid}/messages`)); } catch {} }
   renderLog(); renderSorties(); learn(); SKY.render();
   if (sortiesSheet.open) sortiesSheet.close();
@@ -1100,7 +1167,7 @@ function swVersion(){
 function safeApi(u){
   try {
     const x = new URL(u);
-    if (x.protocol === 'https:' && x.hostname.endsWith('.ts.net')) return x.origin;
+    if (x.protocol === 'https:' && x.hostname.endsWith('.ts.net') && x.port === '8700') return x.origin;
     if (x.origin === location.origin && ['127.0.0.1', 'localhost'].includes(x.hostname)) return x.origin;   // the Mac's practice laptop
   } catch {}
   return null;
@@ -1114,7 +1181,16 @@ function readCfg(){
   try { cfg = JSON.parse(atob(raw.replace(/-/g, '+').replace(/_/g, '/'))); } catch { try { cfg = JSON.parse(decodeURIComponent(raw)); } catch {} }
   const api_ = cfg && typeof cfg.token === 'string' && cfg.token.length >= 16 && safeApi(cfg.api);
   if (!api_){ S.badCfg = true; return false; }
-  store.set('api', api_); store.set('token', cfg.token); API = api_; TOKEN = cfg.token;
+  S.cfg = { api: api_, token: cfg.token };                          // kept only once the laptop takes the key (pairWith)
+  return true;
+}
+async function pairWith(cfg){
+  try {
+    const r = await fetch(cfg.api + '/api/sessions', { headers: { Authorization: `Bearer ${cfg.token}` }, cache: 'no-store', signal: AbortSignal.timeout(PROBE_TO) });
+    if (r.status === 401){ fault(null, 'NOT PAIRED', 'badkey'); return false; }
+    if (!r.ok) throw new Error(r.status);
+  } catch { fault(null, 'NO CONTACT', 'pairing'); return false; }
+  store.set('api', cfg.api); store.set('token', cfg.token); API = cfg.api; TOKEN = cfg.token;
   navigator.storage?.persist?.().catch(() => {});
   return true;
 }
@@ -1130,6 +1206,7 @@ on(window, 'hashchange', () => { if (location.hash.startsWith('#cfg=') || locati
 // ── Visibility: resync on return, play what arrived while away ──
 on(document, 'visibilitychange', () => {
   if (document.hidden) return;
+  if (!F && API && TOKEN && (lens.dataset.state === 'rest' || ['NO CONTACT', 'NO SIGNAL'].includes(S.fault?.word))){ S.retryN = 0; checkIn(); }
   const f = F; if (!f) return;
   resync(f);
   if (f.wantsLock && !f.lock) holdWake(f);
@@ -1146,9 +1223,9 @@ on(window, 'pagehide', () => {
   AC?.close().catch(() => {}); AC = null;
 });
 try {
-  navigator.mediaSession.setActionHandler('play', () => voice.play().catch(() => {}));
+  navigator.mediaSession.setActionHandler('play', () => { if (lens.dataset.state === 'speaking') voice.play().catch(() => {}); });
   navigator.mediaSession.setActionHandler('pause', () => voice.pause());
-  navigator.mediaSession.setActionHandler('stop', () => { stopVoice(); if (lens.dataset.state === 'speaking') setState('rest'); });
+  navigator.mediaSession.setActionHandler('stop', hushVoice);
 } catch {}
 new ResizeObserver(() => {                                         // the unfold: re-read the geometry, keep the clock true
   paintScale(); SKY.render();
@@ -1159,6 +1236,7 @@ new ResizeObserver(() => {                                         // the unfold
 function registerSW(){
   if (!('serviceWorker' in navigator)) return;
   navigator.serviceWorker.register('sw.js').then(reg => {
+    if (reg.waiting && navigator.serviceWorker.controller){ S.update = reg.waiting; maybeUpdate(); }
     reg.addEventListener('updatefound', () => {
       const w = reg.installing;
       w?.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) S.update = w; maybeUpdate(); });
@@ -1176,13 +1254,20 @@ function maybeUpdate(){                                            // never mid-
 // ── Cold open: flat glass, then the sheen if home answers, then his marks fade in ──
 async function checkIn(){
   const p = contact(await probe());
-  if (!p.ok){ if (lens.dataset.state === 'rest') noContact(null, p); return false; }
-  if (S.fault && ['NO CONTACT', 'NO SIGNAL'].includes(S.fault.word)) clearFault();
-  if (!S.booted) await loadSky();
+  if (!p.ok){
+    if (lens.dataset.state === 'rest' || (S.fault && !S.fault.f && ['NO CONTACT', 'NO SIGNAL'].includes(S.fault.word))) noContact(null, p);
+    return false; }
+  S.retryN = 0; APP.clear(S.retryT);
+  if (S.fault && ['NO CONTACT', 'NO SIGNAL'].includes(S.fault.word) && !S.fault.f) clearFault();
+  if (!S.booted && !S.loadingSky) await loadSky();
   if (lens.dataset.state === 'rest') stateWords();
   return true;
 }
 async function loadSky(){
+  S.loadingSky = true;
+  try { await loadSkyOnce(); } finally { S.loadingSky = false; }
+}
+async function loadSkyOnce(){
   let sessions;
   try { sessions = await api('/api/sessions'); }
   catch (e) { if (e.status === 401) fault(null, 'NOT PAIRED'); return; }
@@ -1197,19 +1282,24 @@ async function loadSky(){
   const msgs = S.sid ? S.bySid.get(S.sid) || [] : [], last = msgs.at(-1);
   if (last?.role === 'user' && !last.error){                       // the last question never got its answer here
     const r = await reconcile(S.sid, last.content).catch(() => null);
-    if (r?.state === 'answered'){ renderLog(); F = newFlight('call'); F.sent = last.content; F.scale = scaleMs(); land(F, r.reply, true); }
+    if (r?.state === 'answered'){
+      renderLog();
+      if (Date.now() - when(r.reply.created_at) < AWAY_MS){ F = newFlight('call'); F.sent = last.content; F.sid = S.sid; F.scale = scaleMs(); land(F, r.reply, true); }
+      else { S.away.add(r.reply.id); renderMeta(r.reply.id); fault(null, '{HOME}', 'away'); S.fault.reply = r.reply; }   // older: no autoplay
+    }
     else if (r?.state === 'still-thinking'){ F = newFlight('call'); watchPending(F, last.content, when(last.created_at)); }
   }
 }
 async function boot(){
-  const paired = readCfg();
+  const fresh = readCfg();
   setFlood('none'); setState('rest'); paintScale();
   if (store.get('typed') === '1'){ S.typed = true; typedBox.hidden = false; glassAction('SEND'); }
   capEl.toggleAttribute('data-dim', true);
   registerSW();
   if (S.badCfg) return fault(null, 'NOT PAIRED', 'new'), sub("That setup code didn't work. Scan it again.");
+  if (S.cfg){ const ok = await pairWith(S.cfg); S.cfg = null; if (!ok) return; }
   if (!API || !TOKEN) return fault(null, 'NOT PAIRED', 'new');
-  if (await checkIn() && paired){
+  if (await checkIn() && fresh){
     caption('PAIRED · {HOME} IS UP', '', 2400);
     openPretrip();
   }
