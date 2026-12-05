@@ -1064,9 +1064,10 @@ on(moreBtn, 'click', () => { if (S.fault?.spec.more){ sub(S.fault.spec.more); mo
 const TRIPQ = 'trips';
 function trip(f, outcome, reply){
   if (!f?.endAt || f.tripped?.has(outcome)) return;
+  if (outcome === 'ok' && f.tripped?.has('away')) return;            // heard after he came back: the 'away' trip already says it
   (f.tripped ||= new Set()).add(outcome);
   const d = (a, b) => (a && b ? Math.round(b - a) : null), c = navigator.connection || {};
-  const rec = { at: Date.now(), outcome, build: BUILD, message_id: reply?.id ?? null, auto: !!f.auto, typed: !f.startedAt,
+  const rec = { at: Date.now(), flight: f.endAt, outcome, build: BUILD, message_id: reply?.id ?? null, auto: !!f.auto, typed: !f.startedAt,
     screen: isInner() ? 'inner' : 'cover', open_ms: f.auto || !f.downAt ? null : d(f.downAt, f.startedAt),
     talk_ms: d(f.startedAt, f.endAt), hear_ms: d(f.endAt, f.heardAt), pieces: f.heard?.pieces ?? null, hear_server_ms: f.heard?.ms ?? null,
     say_ms: d(f.sentAt, f.repliedAt), model_ms: reply?.ms ?? null, voice_ms: d(f.repliedAt, f.soundAt),
