@@ -74,6 +74,7 @@ function newFlight(kind){
   f.clear = id => { clearTimeout(id); f.timers.delete(id); };
   f.anim = a => { f.anims.add(a); a.finished.then(() => f.anims.delete(a), () => {}); return a; };
   f.end = why => { if (ctl.signal.aborted) return; ctl.abort(why);
+    if (f === F) try { fillerAudio.pause(); } catch {}             // "Copy that" ends with the call that asked for it
     f.timers.forEach(clearTimeout); f.timers.clear();
     f.anims.forEach(a => a.cancel()); f.anims.clear();             // cancel = land on the inline truth
     cancelAnimationFrame(f.raf); f.raf = 0;
@@ -234,7 +235,7 @@ async function runFaultAction(){
   if (act === 'TYPE IT'){ clearFault(); return setTyped(true); }
   if (act === 'SEND WHEN BACK') return;                            // it goes by itself on `online`
   if (act === 'SEND' || act === 'SAY AGAIN') return sayAgain(fl.f?.sent ?? S.lastSent);
-  if (act.includes('TAP TO HEAR')) return hear(fl.reply ?? S.lastReply);
+  if (act.includes('TAP TO HEAR')) return hear(fl.reply ?? S.lastReply, fl.from || 0);
 }
 
 // ── Pointer grammar: holds talk, taps act, a hold while home speaks breaks in ──
@@ -277,6 +278,7 @@ on(lens, 'keyup', e => { if (e.key === ' ' || e.key === 'Enter'){ e.preventDefau
 
 function startCall(heldSince = Date.now()){
   if (!API || !TOKEN) return fault(null, 'NOT PAIRED', 'new');
+  try { fillerAudio.pause(); } catch {}                            // never into an open mic
   F?.end('new call'); F = newFlight('call'); F.downAt = heldSince;
   S.fault = null; lens.removeAttribute('data-fault'); action.hidden = true;
   setState('opening'); led('opening'); ac();                        // unlock audio inside the gesture
@@ -332,6 +334,7 @@ function rotate(f){
   old.onstop = () => { const blob = new Blob(old.chunks, { type: old.mimeType || 'audio/webm' });
     if (blob.size >= 1000){ f.blobs.push(blob); f.pieces.push(hearBlob(f, blob)); } };
   try { old.stop(); } catch { return; }
+  f.spokeSincePiece = false;
   startRec(f);
 }
 function hearBlob(f, blob){                                         // one piece to the laptop's ears; never rejects
@@ -380,7 +383,7 @@ function level(f){
   };
   f.raf = requestAnimationFrame(frame);
 }
-function onSpeech(f){ if (f.fuse){ f.fuse.cancel(); f.fuse = null; } f.clear(f.fuseT); f.clear(f.idle); }
+function onSpeech(f){ f.spokeSincePiece = true; if (f.fuse){ f.fuse.cancel(); f.fuse = null; } f.clear(f.fuseT); f.clear(f.idle); }
 function armFuse(f){                                               // he went quiet: only while locked, once he has spoken
   if (!f.locked || !f.spoke || f.took) return;
   onSpeech(f);
@@ -404,7 +407,8 @@ async function fireMicEnded(f){
   if (f.resending) f.pieces = f.blobs.map(b => hearBlob(f, b));   // SEND IT AGAIN: every piece, from the top
   else {
     const last = new Blob(f.rec?.chunks || [], { type: f.rec?.mimeType || 'audio/webm' });
-    if (last.size >= 1000){ f.blobs.push(last); f.pieces.push(hearBlob(f, last)); }
+    const quietTail = f.pieces.length && !f.spokeSincePiece;        // only room noise since the last piece went
+    if (last.size >= 1000 && !quietTail){ f.blobs.push(last); f.pieces.push(hearBlob(f, last)); }
   }
   f.resending = false;
   if (!f.blobs.length) return scratch(f, "DIDN'T CATCH THAT", 'Nothing was sent.');
@@ -608,7 +612,6 @@ async function sayAgain(text){
 // ── The return: the hand stops dead, blue falls, the voice comes home ──
 function land(f, reply, away = false){
   if (f.left || f !== F) return leftOutcome(f, reply);
-  try { fillerAudio.pause(); } catch {}                            // the real answer wins
   f.landed = true; f.hb?.abort(); f.arm?.pause(); led('off'); leaveIt.hidden = true;
   const sc = f.scale, waited = away ? reply.ms : Date.now() - f.sentAt;
   secs.textContent = Math.round(waited / 1000);                    // what he lived, frozen
@@ -650,6 +653,7 @@ async function inbound(f, reply){
     artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] }); } catch {}   // never the reply text
   if (document.hidden){ f.deferred = { reply, at: Date.now() }; notifyAway(reply); return; }
   doubleClick();
+  try { fillerAudio.pause(); } catch {}                            // the real answer wins, the moment its voice starts
   f.after(110, () => voice.play().then(() => { if (!live(f)) return; setState('speaking'); drawDeckline(f); })
     .catch(() => { if (!live(f)) return; releaseWake(f); fault(null, 'TAP TO HEAR'); S.fault.reply = reply; }));
 }
@@ -673,9 +677,9 @@ function notifyAway(reply){
   navigator.serviceWorker?.ready.then(r => r.showNotification(`${callsign()} answered`, {
     body: `${w ? Math.round(w / 1000) + ' s · ' : ''}tap to hear`, badge: 'badge-96.png', icon: 'icon-192.png', tag: 'bb-reply' })).catch(() => {});
 }
-function queueParts(f, reply, first){                              // part 0 is in hand; ask for part 1 while it plays
-  f.reply = reply; f.part = 0; f.total = first.total || 1; f.env = first.env;
-  f.next = f.total > 1 ? fetchPart(reply.id, 1, f.signal).catch(() => null) : null;
+function queueParts(f, reply, first, at = 0){                      // one part is in hand; ask for the next while it plays
+  f.reply = reply; f.part = at; f.total = first.total || 1; f.env = first.env; f.paused = false;
+  f.next = at + 1 < f.total ? fetchPart(reply.id, at + 1, f.signal).catch(() => null) : null;
   voice.src = first.url; S.voiceFlight = f;
 }
 on(voice, 'ended', async () => {
@@ -686,11 +690,17 @@ on(voice, 'ended', async () => {
     if (sp){
       f.part++; f.env = sp.env; voice.src = sp.url;
       f.next = f.part + 1 < f.total ? fetchPart(f.reply.id, f.part + 1, f.signal).catch(() => null) : null;
-      return voice.play().catch(() => finishVoice(f));
+      if (f.paused) return;                                         // he paused: the next part waits for his tap
+      return voice.play().catch(() => cutShort(f, f.part));
     }
+    return cutShort(f, f.part + 1);                                 // the next part never came
   }
   finishVoice(f);
 });
+function cutShort(f, from){                                         // the answer stopped partway: offer the rest, don't pretend it ended
+  S.voiceFlight = null; cancelAnimationFrame(f.raf); f.raf = 0; f.canvas?.remove(); f.canvas = null;
+  releaseWake(f); fault(null, 'TAP TO HEAR'); S.fault.reply = f.reply; S.fault.from = from;
+}
 function finishVoice(f){
   S.voiceFlight = null;
   if (!live(f)) return;                                             // only the call that started this voice settles the glass
@@ -716,18 +726,22 @@ function hushVoice(){                                              // stop home 
   stopVoice();
   if (['speaking', 'inbound'].includes(lens.dataset.state)){ F?.end('hush'); F = null; setFlood('none'); setState('rest'); }
 }
-function togglePause(){ if (voice.paused){ voice.play().catch(() => {}); caption('{HOME}'); } else { voice.pause(); caption('{HOME}', 'paused · tap to go on'); } }
+function togglePause(){
+  const f = S.voiceFlight;
+  if (voice.paused){ if (f) f.paused = false; voice.play().catch(() => {}); caption('{HOME}'); }
+  else { if (f) f.paused = true; voice.pause(); caption('{HOME}', 'paused · tap to go on'); }
+}
 function stopVoice(){ try { voice.pause(); } catch {} voice.removeAttribute('src'); voice.load(); }
-async function hear(reply){                                        // tap a reply: hear it again
+async function hear(reply, from = 0){                              // tap a reply: hear it again (or the rest, from a part)
   if (!reply || !['rest', 'fault'].includes(lens.dataset.state)) return;
   clearFault(); stopVoice(); F?.end('hear'); F = newFlight('hear');
   const f = F; ac();
   const row = log.querySelector(`[data-id="${reply.id}"]`); row?.toggleAttribute('data-hearing', true);
   f.after(60000, () => row?.removeAttribute('data-hearing'));
-  let sp; try { sp = await fetchPart(reply.id, 0, f.signal); } catch {}
+  let sp; try { sp = await fetchPart(reply.id, from, f.signal); } catch {}
   if (!live(f)) return;
-  if (!sp){ row?.removeAttribute('data-hearing'); fault(null, 'NO VOICE'); S.fault.reply = reply; return; }
-  queueParts(f, reply, sp); setFlood('sky');
+  if (!sp){ row?.removeAttribute('data-hearing'); fault(null, 'NO VOICE'); S.fault.reply = reply; S.fault.from = from; return; }
+  queueParts(f, reply, sp, from); setFlood('sky');
   voice.play().then(() => { if (!live(f)) return; setState('speaking'); drawDeckline(f); })
     .catch(() => { fault(null, 'TAP TO HEAR'); S.fault.reply = reply; });
   voice.addEventListener('ended', () => row?.removeAttribute('data-hearing'), { once: true });
@@ -953,12 +967,12 @@ function latestChip(){
     newest.querySelector('.bb-meta').append(b);
   }
 }
-async function rate(id, value){
-  const m = allMessages().find(x => x.id === id); if (!m) return false;
-  const next = m.rating === value ? 0 : value;                     // a second tap takes it back
-  try { await api(`/api/messages/${id}/rating`, { method: 'PUT', body: JSON.stringify({ rating: next }) }); } catch { return false; }
+async function rate(id, value, toggle = true){                     // returns what the laptop now holds: 1, -1, 0, or null if it failed
+  const m = allMessages().find(x => x.id === id); if (!m) return null;
+  const next = toggle && m.rating === value ? 0 : value;           // a second tap on a chip takes it back
+  try { await api(`/api/messages/${id}/rating`, { method: 'PUT', body: JSON.stringify({ rating: next }) }); } catch { return null; }
   m.rating = next || null; latestChip();
-  return true;
+  return next;
 }
 // Saying "good copy" or "bad copy" right after an answer rates it instead of asking.
 function rateByVoice(f, text){
@@ -967,8 +981,8 @@ function rateByVoice(f, text){
   const last = value && (S.bySid.get(S.sid) || []).filter(m => m.role === 'assistant').at(-1);
   if (!last) return false;
   f.end('rated'); if (F === f) F = null; setFlood('none'); setState('rest');
-  rate(last.id, value).then(ok => caption(ok ? (value > 0 ? 'GOOD COPY' : 'BAD COPY') : 'NOT SAVED',
-    ok ? 'noted · it helps train your own model' : "the laptop didn't take it", 2400));
+  rate(last.id, value, false).then(saved => caption(saved === 1 ? 'GOOD COPY' : saved === -1 ? 'BAD COPY' : 'NOT SAVED',
+    saved ? 'noted · it helps train your own model' : "the laptop didn't take it", 2400));
   return true;
 }
 function markUnanswered(target){                                   // a row, or the newest question with this text
@@ -1275,9 +1289,9 @@ async function openPretrip(){
       if (last) hear(last);
     });
     else setCheck(lines.voice, showVoice(), p.health.voice_ready);
-    setCheck(lines.logs, 'ON THE LAPTOP', true, p.health.data_dir
-      ? `${p.health.data_dir}: every talk, the voice files and the log, on the laptop's own disk. Not OneDrive, not Google.`
-      : "Every talk and the voice files stay on the laptop's own disk.");
+    api('/api/context').then(c => setCheck(lines.logs, 'ON THE LAPTOP', true, c.data_dir
+      ? `${c.data_dir}: every talk, the voice files and the log, on the laptop's own disk. Not OneDrive, not Google.`
+      : "Every talk and the voice files stay on the laptop's own disk.")).catch(() => {});
     if (p.health.hearing) setCheck(lines.hear, 'ON THE LAPTOP', p.health.hearing_ready !== false,
       p.health.hearing_ready === false ? 'Voice to text is still warming up on the laptop.' : `Your laptop turns your voice into words (${p.health.hearing}). The recording is dropped once it's heard. Google never gets it.`);
     else setCheck(lines.hear, 'DOWN ON THE LAPTOP', false, 'This laptop server has no voice to text. Type it for now.');
@@ -1404,8 +1418,8 @@ on(window, 'pagehide', () => {
   AC?.close().catch(() => {}); AC = null;
 });
 try {
-  navigator.mediaSession.setActionHandler('play', () => { if (lens.dataset.state === 'speaking') voice.play().catch(() => {}); });
-  navigator.mediaSession.setActionHandler('pause', () => voice.pause());
+  navigator.mediaSession.setActionHandler('play', () => { if (lens.dataset.state === 'speaking' && voice.paused) togglePause(); });
+  navigator.mediaSession.setActionHandler('pause', () => { if (lens.dataset.state === 'speaking' && !voice.paused) togglePause(); });
   navigator.mediaSession.setActionHandler('stop', hushVoice);
 } catch {}
 new ResizeObserver(() => {                                         // the unfold: re-read the geometry, keep the clock true
