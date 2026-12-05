@@ -34,7 +34,7 @@ const voiceOf = h => { const v = store.get('voice'); return v && (h?.voices || [
 // The build THIS page runs. sw.js carries the same string as its VERSION and the two
 // are bumped together (as Dispatch does, card #541): a page whose BUILD is behind its
 // worker's VERSION is old, and the version pill in the top bar says so.
-const BUILD = 'breaker-shell-v5';
+const BUILD = 'breaker-shell-v6';
 const CHECK_EVERY_MS = 5 * 60000;              // the mic opens again after an answer (on unless he turns it off)
 const words = s => s.replaceAll('{HOME}', callsign()).replaceAll('{home}', callsign().toLowerCase());
 const hdr = (h = {}) => ({ ...h, Authorization: `Bearer ${TOKEN}` });
@@ -198,6 +198,7 @@ const FAULTS = {
 };
 function fault(f, word, why){
   if (f && (f.left || f !== F)) return leftOutcome(f, null);        // a call he left, or an old one, never takes the glass
+  if (f) trip(f, (word + (why ? ':' + why : '')).toLowerCase());
   if (f){ f.landed = true; f.hb?.abort(); f.arm?.pause(); releaseWake(f); }
   const spec = FAULTS[word + (why ? ':' + why : '')] ?? FAULTS[word];
   S.fault = { word, why, spec, f };
@@ -219,7 +220,7 @@ function retryLater(word){                                         // no contact
 function leftOutcome(f, reply){                                    // after LEAVE IT (or from an old call) it all lands quietly in the log
   if (S.leftFlight === f) S.leftFlight = null;
   if (reply) landQuiet(f, reply);
-  else { unanswered(f); f.end('left'); }
+  else { trip(f, 'left, unanswered'); unanswered(f); f.end('left'); }
   if (lens.dataset.state === 'rest') stateWords();
 }
 function clearFault(){ S.fault = null; lens.removeAttribute('data-fault'); led('off'); setState('rest'); }
@@ -289,6 +290,7 @@ function lockMic(f){ f.locked = true; buzz([12, 40, 12]); lens.toggleAttribute('
   f.idle = f.after(LOCK_IDLE, () => { if (!f.spoke) f.auto ? scratch(f, 'READY', 'mic closed · tap to talk') : scratch(f, "DIDN'T CATCH THAT", 'Nothing was sent.'); }); }
 function scratch(f, word, line){
   if (f && f !== F){ f.end('old'); return; }                         // an old call never takes the glass
+  if (f?.took) trip(f, word.toLowerCase());                         // a take that went nowhere is part of the drive too
   f?.end('scratch'); if (f === F) F = null;
   setFlood('none'); led('off'); buzz([6]);
   setState('rest'); caption(word, line, 2000);
@@ -394,7 +396,7 @@ function armFuse(f){                                               // he went qu
 function endTake(f){
   if (f.took) return;
   if (!f.rec){ f.released = true; return; }                        // still opening: end it as soon as it is open
-  f.took = true; f.clear(f.fuseT); f.clear(f.idle); f.fuse?.cancel();
+  f.took = true; f.endAt = Date.now(); f.clear(f.fuseT); f.clear(f.idle); f.fuse?.cancel();
   cancelAnimationFrame(f.raf); f.raf = 0;
   lens.removeAttribute('data-locked'); lens.removeAttribute('aria-pressed');
   setState('copying'); buzz([8]);
@@ -403,7 +405,7 @@ function endTake(f){
 async function fireMicEnded(f){
   f.stream?.getTracks().forEach(t => t.stop()); f.stream = null; f.src?.disconnect(); f.src = null; led('off');
   if (f.signal.aborted) return;
-  if (!f.took){ f.took = true; setState('copying'); }              // the recorder ended on its own
+  if (!f.took){ f.took = true; f.endAt = Date.now(); setState('copying'); }   // the recorder ended on its own
   if (f.resending) f.pieces = f.blobs.map(b => hearBlob(f, b));   // SEND IT AGAIN: every piece, from the top
   else {
     const last = new Blob(f.rec?.chunks || [], { type: f.rec?.mimeType || 'audio/webm' });
@@ -415,6 +417,7 @@ async function fireMicEnded(f){
   f.take = true;                                                   // the pieces are kept for SEND IT AGAIN until heard
   if (!navigator.onLine) return fault(f, 'NO SIGNAL');
   const heardAll = await Promise.all(f.pieces);
+  f.heardAt = Date.now();
   if (f.signal.aborted) return;
   const broke = heardAll.find(h => h.err);
   if (broke){
@@ -430,7 +433,7 @@ async function fireMicEnded(f){
   const each = heardAll.map(h => h.got.heard || {});
   const heard = { model: each[0].model, seconds: +each.reduce((a, h) => a + (h.seconds || 0), 0).toFixed(1),
                   ms: Math.max(...each.map(h => h.ms || 0)), pieces: each.length };
-  f.take = null; f.blobs = [];
+  f.take = null; f.blobs = []; f.heard = heard;
   if (rateByVoice(f, text)) return;                                // "good copy" / "bad copy" rates the last answer
   send(f, text, heard);
 }
@@ -442,7 +445,7 @@ function noContact(f, p){
 
 // ── Send and wait: the /say POST never gets an abort signal ──
 async function send(f, text, heard){
-  f.sent = S.lastSent = text.trim(); f.sentAt = Date.now(); f.visibleAtSend = !document.hidden; f.kind = 'call';
+  f.sent = S.lastSent = text.trim(); f.sentAt = Date.now(); f.endAt ||= f.sentAt; f.visibleAtSend = !document.hidden; f.kind = 'call';
   setState('wait'); buzz([8, 40, 8]); lens.removeAttribute('data-locked');
   setFlood('sent'); led('flash');                                   // his gold drains into the mask
   addRow({ role: 'user', content: f.sent }, { fresh: true });
@@ -458,6 +461,7 @@ async function send(f, text, heard){
       headers: hdr({ 'Content-Type': 'application/json' }), body: JSON.stringify({ text: f.sent, ...(heard ? { heard } : {}),
         ...(store.get('think') === '1' ? { think: true } : {}), ...(store.get('voice') ? { voice: store.get('voice') } : {}) }) });
     body = await res.json().catch(() => ({}));
+    f.repliedAt = Date.now();
   } catch (e) {
     if (e.status === 401) return fault(f, 'NOT PAIRED');
     return afterNetFail(f);                                        // reconcile before SAY AGAIN, always
@@ -638,6 +642,7 @@ function land(f, reply, away = false){
   inbound(f, reply);
 }
 function landQuiet(f, reply){                                       // after LEAVE IT: it lands in the log, no show
+  trip(f, 'left, landed', reply);
   storeReply(reply); SKY.landed(reply, Math.min(reply.ms, scaleMs()) / scaleMs()); learn();
   S.away.add(reply.id); if (reply.session_id === S.sid) addRow(reply, { fresh: true }); S.lastReply = reply;
   f.end('left, landed');
@@ -647,15 +652,15 @@ async function inbound(f, reply){
   let sp = null;
   try { sp = await fetchPart(reply.id, 0, f.signal); } catch {}
   if (!live(f)) return;
-  if (!sp){ releaseWake(f); fault(null, 'NO VOICE'); S.fault.reply = reply; return; }
+  if (!sp){ trip(f, 'no voice', reply); releaseWake(f); fault(null, 'NO VOICE'); S.fault.reply = reply; return; }
   queueParts(f, reply, sp);
   try { navigator.mediaSession.metadata = new MediaMetadata({ title: callsign(), artist: 'bik-breaker',
     artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] }); } catch {}   // never the reply text
-  if (document.hidden){ f.deferred = { reply, at: Date.now() }; notifyAway(reply); return; }
+  if (document.hidden){ trip(f, 'away', reply); f.deferred = { reply, at: Date.now() }; notifyAway(reply); return; }
   doubleClick();
   try { fillerAudio.pause(); } catch {}                            // the real answer wins, the moment its voice starts
-  f.after(110, () => voice.play().then(() => { if (!live(f)) return; setState('speaking'); drawDeckline(f); })
-    .catch(() => { if (!live(f)) return; releaseWake(f); fault(null, 'TAP TO HEAR'); S.fault.reply = reply; }));
+  f.after(110, () => voice.play().then(() => { f.soundAt = Date.now(); trip(f, 'ok', reply); if (!live(f)) return; setState('speaking'); drawDeckline(f); })
+    .catch(() => { trip(f, 'tap to hear', reply); if (!live(f)) return; releaseWake(f); fault(null, 'TAP TO HEAR'); S.fault.reply = reply; }));
 }
 const fillerAudio = new Audio();
 async function filler(f){                                          // the laptop is slow today: say so, the radio way
@@ -668,7 +673,7 @@ async function filler(f){                                          // the laptop
       (S.fillers ||= {})[who] = URL.createObjectURL(await r.blob());
     }
     if (!live(f) || f.landed || document.hidden || lens.dataset.state !== 'wait') return;
-    fillerAudio.src = S.fillers[who]; fillerAudio.play().catch(() => {});
+    fillerAudio.src = S.fillers[who]; fillerAudio.play().then(() => { f.fillerPlayed = true; }, () => {});
   } catch {}
 }
 function notifyAway(reply){
@@ -1052,6 +1057,38 @@ on(window, 'online', () => {
   if (!F && ['NO CONTACT', 'NO SIGNAL'].includes(S.fault?.word)){ S.retryN = 0; checkIn(); }
 });
 on(moreBtn, 'click', () => { if (S.fault?.spec.more){ sub(S.fault.spec.more); moreBtn.hidden = true; } });
+
+// ── DRIVE LOG: where each call's seconds went, kept on the laptop for the road test ──
+// Timings only: never his words, never where he is. A trip made with no signal waits
+// on the phone (the newest 50) and goes up with the next one; dev/drive_report.py reads them.
+const TRIPQ = 'trips';
+function trip(f, outcome, reply){
+  if (!f?.endAt || f.tripped?.has(outcome)) return;
+  (f.tripped ||= new Set()).add(outcome);
+  const d = (a, b) => (a && b ? Math.round(b - a) : null), c = navigator.connection || {};
+  const rec = { at: Date.now(), outcome, build: BUILD, message_id: reply?.id ?? null, auto: !!f.auto, typed: !f.startedAt,
+    screen: isInner() ? 'inner' : 'cover', open_ms: f.auto || !f.downAt ? null : d(f.downAt, f.startedAt),
+    talk_ms: d(f.startedAt, f.endAt), hear_ms: d(f.endAt, f.heardAt), pieces: f.heard?.pieces ?? null, hear_server_ms: f.heard?.ms ?? null,
+    say_ms: d(f.sentAt, f.repliedAt), model_ms: reply?.ms ?? null, voice_ms: d(f.repliedAt, f.soundAt),
+    dead_air_ms: d(f.endAt, f.soundAt), filler: !!f.fillerPlayed,
+    net: c.effectiveType || null, rtt: c.rtt ?? null, downlink: c.downlink ?? null, online: navigator.onLine };
+  let q = []; try { q = JSON.parse(store.get(TRIPQ) || '[]'); } catch {}
+  store.set(TRIPQ, JSON.stringify([...q, rec].slice(-50)));
+  flushTrips();
+}
+async function flushTrips(){
+  if (S.flushing || !API || !TOKEN) return;
+  let q = []; try { q = JSON.parse(store.get(TRIPQ) || '[]'); } catch {}
+  if (!q.length) return;
+  S.flushing = true;
+  try {
+    const r = await fetch(`${API}/api/trips`, { method: 'POST', headers: hdr({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ trips: q }), keepalive: true, signal: AbortSignal.timeout(10000) });
+    if (r.ok){ let now = []; try { now = JSON.parse(store.get(TRIPQ) || '[]'); } catch {}
+      store.set(TRIPQ, JSON.stringify(now.filter(t => !q.some(x => x.at === t.at && x.outcome === t.outcome)))); }
+  } catch {} finally { S.flushing = false; }
+}
+on(window, 'online', flushTrips);
 
 // ── SORTIES ───────────────────────────────────────────────────
 const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto', style: 'short' });
