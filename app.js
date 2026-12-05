@@ -27,7 +27,12 @@ const store = {
 };
 let API = store.get('api') || '', TOKEN = store.get('token') || '';
 const callsign = () => (store.get('callsign') || 'HOME').toUpperCase();
-const followUp = () => store.get('followup') !== '0';              // the mic opens again after an answer (on unless he turns it off)
+const followUp = () => store.get('followup') !== '0';
+// The build THIS page runs. sw.js carries the same string as its VERSION and the two
+// are bumped together (as Dispatch does, card #541): a page whose BUILD is behind its
+// worker's VERSION is old, and the version pill in the top bar says so.
+const BUILD = 'breaker-shell-v3';
+const CHECK_EVERY_MS = 5 * 60000;              // the mic opens again after an answer (on unless he turns it off)
 const words = s => s.replaceAll('{HOME}', callsign()).replaceAll('{home}', callsign().toLowerCase());
 const hdr = (h = {}) => ({ ...h, Authorization: `Bearer ${TOKEN}` });
 async function api(path, opts = {}){
@@ -1125,7 +1130,7 @@ async function openPretrip(){
     hear: check('VOICE-TO-TEXT'), typed: check('USE KEYBOARD MIC', '', 'Type, or talk through your keyboard\'s own mic.'),
     followup: check('MIC BACK ON', '', words('When {HOME} finishes, the mic opens again so you can just talk back. Say nothing and it closes in 8 seconds.')),
     record: check('THE RECORD'), call: check('CALLSIGN', callsign()), notify: check(words('TELL ME WHEN {HOME} ANSWERS'), ''),
-    version: check('VERSION') };
+    version: check('VERSION', '', 'Tap to fetch the newest version. It never reloads in the middle of a call.') };
   list.replaceChildren(...Object.values(lines));
   const btn = (li, text, fn) => { const b = el('button', 'bb-chip', text); b.type = 'button'; on(b, 'click', fn); li.querySelector('output').replaceChildren(b); };
   btn(lines.mic, 'TEST MIC', async () => {
@@ -1146,7 +1151,7 @@ async function openPretrip(){
     if (Notification.permission === 'granted') setCheck(lines.notify, 'ON', true);
     else btn(lines.notify, 'ASK', async () => { const p = await Notification.requestPermission(); setCheck(lines.notify, p === 'granted' ? 'ON' : 'OFF', p === 'granted'); });
   } else setCheck(lines.notify, 'NOT ON THIS PHONE', null);
-  swVersion().then(v => setCheck(lines.version, v || 'NO OFFLINE COPY', !!v));
+  btn(lines.version, verPill.textContent, pullNewest);             // the same pill: tap fetches the newest
   const p = contact(await probe());
   if (p.ok){
     setCheck(lines.contact, words(`{HOME} IS UP · ${p.ms} MS`), true);
@@ -1172,13 +1177,6 @@ async function openPretrip(){
   }
 }
 document.querySelectorAll('[data-pretrip]').forEach(b => on(b, 'click', openPretrip));
-function swVersion(){
-  return new Promise(res => {
-    const c = navigator.serviceWorker?.controller; if (!c) return res(null);
-    const ch = new MessageChannel(); ch.port1.onmessage = e => res(e.data?.version || null);
-    c.postMessage({ type: 'VERSION' }, [ch.port2]); setTimeout(() => res(null), 1500);
-  });
-}
 
 // ── Pairing and reset ─────────────────────────────────────────
 function safeApi(u){
@@ -1223,6 +1221,7 @@ on(window, 'hashchange', () => { if (location.hash.startsWith('#cfg=') || locati
 // ── Visibility: resync on return, play what arrived while away ──
 on(document, 'visibilitychange', () => {
   if (document.hidden) return;
+  if (Date.now() - (S.lastCheck || 0) > CHECK_EVERY_MS) checkVersion();
   if (!F && API && TOKEN && (lens.dataset.state === 'rest' || ['NO CONTACT', 'NO SIGNAL'].includes(S.fault?.word))){ S.retryN = 0; checkIn(); }
   const f = F; if (!f) return;
   resync(f);
@@ -1250,22 +1249,69 @@ new ResizeObserver(() => {                                         // the unfold
 }).observe(box);
 
 // ── The offline shell ─────────────────────────────────────────
-function registerSW(){
-  if (!('serviceWorker' in navigator)) return;
-  navigator.serviceWorker.register('sw.js').then(reg => {
-    if (reg.waiting && navigator.serviceWorker.controller){ S.update = reg.waiting; maybeUpdate(); }
-    reg.addEventListener('updatefound', () => {
-      const w = reg.installing;
-      w?.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) S.update = w; maybeUpdate(); });
-    });
-  }).catch(() => {});
-  let reloading = false; const had = !!navigator.serviceWorker.controller;   // a first install doesn't reload
-  navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !reloading){ reloading = true; location.reload(); } });
+// ── Versions, as Almanac and Dispatch do them (card #541) ──────
+// The pill shows the build this page runs. The worker is the one that knows which build
+// is installed: asked to (reg.update) the browser re-reads sw.js, a newer worker installs
+// the new files and takes over at once, and answers VERSION. The page only compares that
+// number with BUILD, so the pill can never offer an update that isn't on the phone yet.
+// Nothing reloads by itself: he taps the pill, and never in the middle of a call.
+const verPill = $('#bb-ver');
+const buildNo = v => { const m = /-v(\d+)$/.exec(String(v || '')); return m ? Number(m[1]) : 0; };
+const outOfDate = () => buildNo(S.version) > buildNo(BUILD);
+function askVersion(){ try { S.reg?.active?.postMessage({ type: 'VERSION' }); } catch {} }
+async function checkVersion(){
+  if (!S.reg) return;
+  S.lastCheck = Date.now();
+  try { await S.reg.update(); } catch {}
+  askVersion();
 }
-function maybeUpdate(){                                            // never mid-call: wait for rest
-  if (!S.update) return;
-  if (lens.dataset.state !== 'rest' || F){ APP.after(5000, maybeUpdate); return; }
-  S.update.postMessage({ type: 'SKIP_WAITING' }); S.update = null;
+function versionSeen(v){                                           // at start, after a check, and when a newer worker takes over
+  S.version = String(v || '');
+  if (!outOfDate() && S.pulled){                                   // he pulled and this IS the newest: say so on the pill, briefly
+    S.pulled = false; S.checked = true; APP.clear(S.checkedT);
+    S.checkedT = APP.after(6000, () => { S.checked = false; renderVer(); });
+  }
+  renderVer();
+}
+function renderVer(){
+  const out = outOfDate(), mine = 'v' + buildNo(BUILD), next = 'v' + buildNo(S.version);
+  verPill.textContent = S.updating ? 'updating…' : out ? `${mine} → ${next}` : mine + (S.checked ? ' ✓' : '');
+  verPill.classList.toggle('out', out);
+  verPill.setAttribute('aria-label', S.updating ? 'Fetching the newest version'
+    : out ? `Version ${mine}: ${next} is out, tap to update` : S.checked ? `Version ${mine} is the newest` : `Version ${mine}: tap to fetch the newest`);
+  const line = document.querySelector('#bb-checks .bb-check:last-child button');   // PRE-TRIP's VERSION line, if open
+  if (line && pretripSheet.open) line.textContent = verPill.textContent;
+}
+async function pullNewest(){                                       // tap the pill: fetch the newest and reload, as Dispatch does
+  if (S.updating || !['rest', 'fault'].includes(lens.dataset.state)) return;   // never in the middle of a call
+  S.updating = true; renderVer();
+  try { sessionStorage.setItem('breaker.pulled', '1'); } catch {}
+  if (outOfDate()) return location.reload();                       // the newer worker already holds the new files
+  try {
+    const r = S.reg || await navigator.serviceWorker?.getRegistration();
+    if (r){
+      navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true });
+      setTimeout(() => location.reload(), 3000);                   // already the newest, or a browser that never fires the event
+      await r.update();
+      if (r.waiting) r.waiting.postMessage({ type: 'SKIP_WAITING' });
+      return;
+    }
+  } catch {}
+  location.reload();
+}
+on(verPill, 'click', pullNewest);
+function registerSW(){
+  try { S.pulled = sessionStorage.getItem('breaker.pulled') === '1'; sessionStorage.removeItem('breaker.pulled'); } catch {}
+  renderVer();
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.addEventListener('message', e => { if (e.data?.type === 'VERSION') versionSeen(e.data.version); });
+  navigator.serviceWorker.addEventListener('controllerchange', () => APP.after(300, askVersion));   // a newer build took over: the pill offers it
+  try { navigator.serviceWorker.startMessages(); } catch {}
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    S.reg = reg; S.lastCheck = Date.now();                         // the browser re-reads sw.js itself when the page loads
+    if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+    askVersion();
+  }).catch(() => {});
 }
 
 // ── Cold open: flat glass, then the sheen if home answers, then his marks fade in ──

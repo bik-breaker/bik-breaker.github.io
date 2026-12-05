@@ -50,6 +50,11 @@ button{ font:inherit; color:inherit; }
   font:700 20px/1 var(--bb-cond); letter-spacing:.04em; text-transform:uppercase; color:var(--bb-mid); }
 .bb-title span{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .bb-dot{ flex:none; width:12px; height:12px; border-radius:50%; background:var(--bb-dim); margin-right:4px; }
+/* the version pill, where Almanac and Dispatch keep theirs: tap = fetch the newest and reload */
+.bb-ver{ all:unset; flex:none; min-height:48px; padding:0 8px; cursor:pointer; -webkit-tap-highlight-color:transparent;
+  font:600 14px/1 var(--bb-mono); font-variant-numeric:tabular-nums; color:var(--bb-dim); }
+.bb-ver.out{ color:var(--bb-caution); font-weight:800; }
+.bb-ver:focus-visible{ outline:2px solid var(--bb-rim); outline-offset:2px; border-radius:6px; }
 .bb-dot[data-contact=up]{ background:var(--bb-sky); }
 .bb-dot[data-contact=none]{ background:var(--bb-caution); }
 
