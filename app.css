@@ -335,6 +335,18 @@ button{ font:inherit; color:inherit; }
 .bb-check > p{ grid-column:1 / -1; margin:0; font:500 16px/1.4 var(--bb-sans); color:var(--bb-mid); }
 .bb-check .bb-chip{ min-height:44px; font-size:16px; }
 .bb-pfoot{ margin-top:16px; font:500 16px/1.4 var(--bb-sans); }
+/* what HOME learned: one line a fact, big KEEP / STRIKE */
+.bb-facts{ list-style:none; margin:8px 0 16px; padding:0; display:flex; flex-direction:column; gap:10px; }
+.bb-fact{ display:grid; grid-template-columns:1fr; gap:8px; padding:12px; border-radius:12px; background:rgb(7 22 48/.7);
+  box-shadow:inset 0 0 0 1px rgb(170 215 236/.12); }
+.bb-fact p{ margin:0; font:600 19px/1.35 var(--bb-sans); color:var(--bb-ink); user-select:text; -webkit-user-select:text; }
+.bb-fact .bb-row2{ display:flex; gap:8px; }
+.bb-fact .bb-chip{ flex:1; }
+.bb-fact .bb-keep{ color:var(--bb-navy); background:var(--bb-champ); }
+.bb-fact.kept p{ color:var(--bb-mid); font-weight:500; }
+.bb-facts h4{ margin:10px 0 0; font:800 16px/1 var(--bb-cond); letter-spacing:.1em; color:var(--bb-mid); }
+.bb-learnnow{ width:100%; }
+.bb-rated{ color:var(--bb-sky); }
 .bb-pfoot a{ color:var(--bb-dim); }
 
 /* ── Inner screen (Fold 7 unfolded, near-square) ─────────────── */

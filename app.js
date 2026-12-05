@@ -34,7 +34,7 @@ const voiceOf = h => { const v = store.get('voice'); return v && (h?.voices || [
 // The build THIS page runs. sw.js carries the same string as its VERSION and the two
 // are bumped together (as Dispatch does, card #541): a page whose BUILD is behind its
 // worker's VERSION is old, and the version pill in the top bar says so.
-const BUILD = 'breaker-shell-v4';
+const BUILD = 'breaker-shell-v5';
 const CHECK_EVERY_MS = 5 * 60000;              // the mic opens again after an answer (on unless he turns it off)
 const words = s => s.replaceAll('{HOME}', callsign()).replaceAll('{home}', callsign().toLowerCase());
 const hdr = (h = {}) => ({ ...h, Authorization: `Bearer ${TOKEN}` });
@@ -225,7 +225,7 @@ function clearFault(){ S.fault = null; lens.removeAttribute('data-fault'); led('
 async function runFaultAction(){
   const fl = S.fault; if (!fl) return;
   const act = fl.spec.action;
-  if (fl.resend && !fl.f.signal.aborted){ const f = fl.f; clearFault(); F = f; f.landed = false; setState('copying'); return fireMicEnded(f); }
+  if (fl.resend && !fl.f.signal.aborted){ const f = fl.f; clearFault(); F = f; f.landed = false; f.resending = true; setState('copying'); return fireMicEnded(f); }
   if (act === 'TRY AGAIN'){
     if (fl.f?.sent && fl.f.sid && !fl.f.signal.aborted){             // a question is out there: go and find its answer
       const f = fl.f; clearFault(); F = f; f.landed = false; setState('wait'); return afterNetFail(f, 0, true); }
@@ -304,11 +304,9 @@ async function openMic(f){
     return e.name === 'NotAllowedError' || e.name === 'SecurityError' ? micOff(f) : scratch(f, "DIDN'T CATCH THAT", 'The mic would not open. Nothing was sent.');
   }
   if (f.signal.aborted){ f.stream.getTracks().forEach(t => t.stop()); f.stream = null; return; }
-  const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t)) || '';
-  f.chunks = []; f.rec = new MediaRecorder(f.stream, type ? { mimeType: type } : {});
-  f.rec.ondataavailable = e => e.data.size && f.chunks.push(e.data);
-  f.rec.onstop = () => fireMicEnded(f);
-  f.rec.start(250); f.startedAt = Date.now();
+  f.mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t)) || '';
+  f.blobs = []; f.pieces = [];
+  startRec(f); f.startedAt = Date.now();
   holdWake(f);                                                       // a hot mic waits up to 30 s: the screen must not sleep under it
   f.after(110000, () => endTake(f));                                // the laptop hears up to 2 minutes
   setFlood('gold');
@@ -317,6 +315,30 @@ async function openMic(f){
   if (f.tapSend){ f.tapSend = false; return endTake(f); }          // he tapped again before the mic opened
   if (f.released) return endTake(f);
   level(f);
+}
+// Hear while he talks (12-05): each piece of a take is its own recording. At a pause
+// mid-take the piece so far goes to the laptop's ears while he keeps talking, so when
+// he stops, only the last piece is left to hear.
+function startRec(f){
+  const rec = new MediaRecorder(f.stream, f.mime ? { mimeType: f.mime } : {});
+  rec.chunks = []; rec.startedAt = Date.now();
+  rec.ondataavailable = e => e.data.size && rec.chunks.push(e.data);
+  rec.onstop = () => fireMicEnded(f);
+  rec.start(250); f.rec = rec;
+}
+function rotate(f){
+  const old = f.rec;
+  if (!old || old.state !== 'recording' || f.took || Date.now() - old.startedAt < 2500) return;
+  old.onstop = () => { const blob = new Blob(old.chunks, { type: old.mimeType || 'audio/webm' });
+    if (blob.size >= 1000){ f.blobs.push(blob); f.pieces.push(hearBlob(f, blob)); } };
+  try { old.stop(); } catch { return; }
+  startRec(f);
+}
+function hearBlob(f, blob){                                         // one piece to the laptop's ears; never rejects
+  const cap = Math.max(COPY_CAP, 15000 + 1.2 * blob.size / 4);     // ~4 bytes per ms of opus: longer pieces take longer
+  return fetch(`${API}/api/hear`, { method: 'POST', headers: hdr({ 'Content-Type': blob.type || 'audio/webm' }), body: blob,
+    signal: AbortSignal.any([f.signal, AbortSignal.timeout(cap)]) })
+    .then(async res => ({ res, got: await res.json().catch(() => ({})) }), err => ({ err }));
 }
 function micOff(f, missing){
   f.end('mic off'); if (f === F) F = null;
@@ -349,6 +371,9 @@ function level(f){
       quietSince ||= Date.now();
       if (Date.now() - quietSince > 120){ loud = false; armFuse(f); }
     }
+    if (!loud && f.spoke && quietSince && Date.now() - quietSince > 700 && f.rotatedFor !== quietSince){
+      f.rotatedFor = quietSince; rotate(f);                         // a breath mid-take: send the piece so far
+    }
     const target = Math.min(.38, .10 + Math.max(0, rms - floor) * 2.4);
     shown += (target - shown) * .35;
     if (Math.abs(shown - parseFloat(lens.style.getPropertyValue('--bb-hi') || 0)) > .008) lens.style.setProperty('--bb-hi', shown.toFixed(3));
@@ -376,28 +401,34 @@ async function fireMicEnded(f){
   f.stream?.getTracks().forEach(t => t.stop()); f.stream = null; f.src?.disconnect(); f.src = null; led('off');
   if (f.signal.aborted) return;
   if (!f.took){ f.took = true; setState('copying'); }              // the recorder ended on its own
-  const take = f.take ?? new Blob(f.chunks, { type: f.rec?.mimeType || 'audio/webm' }); f.chunks = [];
-  if (take.size < 1000) return scratch(f, "DIDN'T CATCH THAT", 'Nothing was sent.');
-  f.take = take;                                                   // kept for SAY AGAIN until it is heard
+  if (f.resending) f.pieces = f.blobs.map(b => hearBlob(f, b));   // SEND IT AGAIN: every piece, from the top
+  else {
+    const last = new Blob(f.rec?.chunks || [], { type: f.rec?.mimeType || 'audio/webm' });
+    if (last.size >= 1000){ f.blobs.push(last); f.pieces.push(hearBlob(f, last)); }
+  }
+  f.resending = false;
+  if (!f.blobs.length) return scratch(f, "DIDN'T CATCH THAT", 'Nothing was sent.');
+  f.take = true;                                                   // the pieces are kept for SEND IT AGAIN until heard
   if (!navigator.onLine) return fault(f, 'NO SIGNAL');
-  let res, got = {};
-  const cap = Math.max(COPY_CAP, 15000 + 1.2 * (Date.now() - (f.startedAt || Date.now())));   // longer takes take longer to hear
-  try {
-    res = await fetch(`${API}/api/hear`, { method: 'POST', headers: hdr({ 'Content-Type': take.type || 'audio/webm' }), body: take,
-      signal: AbortSignal.any([f.signal, AbortSignal.timeout(cap)]) });
-    got = await res.json().catch(() => ({}));
-  } catch (e) {
-    if (f.signal.aborted) return;
+  const heardAll = await Promise.all(f.pieces);
+  if (f.signal.aborted) return;
+  const broke = heardAll.find(h => h.err);
+  if (broke){
     const p = await probe(); contact(p);
-    if (p.ok && e.name === 'TimeoutError') return fault(f, "DIDN'T CATCH THAT", 'slow');
+    if (p.ok && broke.err.name === 'TimeoutError') return fault(f, "DIDN'T CATCH THAT", 'slow');
     return noContact(f, p);
   }
-  if (f.signal.aborted) return;
-  if (res.status === 401) return fault(f, 'NOT PAIRED');
-  if (res.status === 413) return scratch(f, 'TOO LONG', 'Say it in pieces.');
-  if (res.status >= 500){ S.voiceDown = true; return scratch(f, "DIDN'T CATCH THAT", 'Voice to text is down on the laptop. Type it, or try again.'); }
-  if (!res.ok || !got.text) return scratch(f, "DIDN'T CATCH THAT", 'Nothing was sent.');
-  f.take = null; send(f, got.text, got.heard);
+  if (heardAll.some(h => h.res.status === 401)) return fault(f, 'NOT PAIRED');
+  if (heardAll.some(h => h.res.status === 413)) return scratch(f, 'TOO LONG', 'Say it in pieces.');
+  if (heardAll.some(h => h.res.status >= 500)){ S.voiceDown = true; return scratch(f, "DIDN'T CATCH THAT", 'Voice to text is down on the laptop. Type it, or try again.'); }
+  const text = heardAll.filter(h => h.res.ok).map(h => (h.got.text || '').trim()).filter(Boolean).join(' ');
+  if (!text) return scratch(f, "DIDN'T CATCH THAT", 'Nothing was sent.');
+  const each = heardAll.map(h => h.got.heard || {});
+  const heard = { model: each[0].model, seconds: +each.reduce((a, h) => a + (h.seconds || 0), 0).toFixed(1),
+                  ms: Math.max(...each.map(h => h.ms || 0)), pieces: each.length };
+  f.take = null; f.blobs = [];
+  if (rateByVoice(f, text)) return;                                // "good copy" / "bad copy" rates the last answer
+  send(f, text, heard);
 }
 function noContact(f, p){
   if (p.why === 'offline') return fault(f, 'NO SIGNAL');
@@ -413,13 +444,15 @@ async function send(f, text, heard){
   addRow({ role: 'user', content: f.sent }, { fresh: true });
   f.scale = scaleMs(); paintScale(f); subAtSend(f);
   startArm(f); tick(f); heartbeat(f); holdWake(f);
+  f.after(2500, () => filler(f));                                  // a slow answer gets "Copy that. Give me a second."
   leaveIt.hidden = true;
   let res, body = {};
   try {
     if (!S.sid){ const s = await api('/api/sessions', { method: 'POST', body: '{}' }); S.sid = s.id; S.bySid.set(s.id, []); S.sessions.unshift({ ...s, count: 0 }); titleText.textContent = s.title; }
     f.sid = S.sid;
     res = await fetch(`${API}/api/sessions/${f.sid}/say`, { method: 'POST',
-      headers: hdr({ 'Content-Type': 'application/json' }), body: JSON.stringify({ text: f.sent, ...(heard ? { heard } : {}) }) });
+      headers: hdr({ 'Content-Type': 'application/json' }), body: JSON.stringify({ text: f.sent, ...(heard ? { heard } : {}),
+        ...(store.get('think') === '1' ? { think: true } : {}), ...(store.get('voice') ? { voice: store.get('voice') } : {}) }) });
     body = await res.json().catch(() => ({}));
   } catch (e) {
     if (e.status === 401) return fault(f, 'NOT PAIRED');
@@ -575,6 +608,7 @@ async function sayAgain(text){
 // ── The return: the hand stops dead, blue falls, the voice comes home ──
 function land(f, reply, away = false){
   if (f.left || f !== F) return leftOutcome(f, reply);
+  try { fillerAudio.pause(); } catch {}                            // the real answer wins
   f.landed = true; f.hb?.abort(); f.arm?.pause(); led('off'); leaveIt.hidden = true;
   const sc = f.scale, waited = away ? reply.ms : Date.now() - f.sentAt;
   secs.textContent = Math.round(waited / 1000);                    // what he lived, frozen
@@ -608,10 +642,10 @@ function landQuiet(f, reply){                                       // after LEA
 }
 async function inbound(f, reply){
   let sp = null;
-  try { sp = await fetchSpeech(reply.id, f.signal); } catch {}
+  try { sp = await fetchPart(reply.id, 0, f.signal); } catch {}
   if (!live(f)) return;
   if (!sp){ releaseWake(f); fault(null, 'NO VOICE'); S.fault.reply = reply; return; }
-  f.env = sp.env; voice.src = sp.url; S.voiceFlight = f;
+  queueParts(f, reply, sp);
   try { navigator.mediaSession.metadata = new MediaMetadata({ title: callsign(), artist: 'bik-breaker',
     artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] }); } catch {}   // never the reply text
   if (document.hidden){ f.deferred = { reply, at: Date.now() }; notifyAway(reply); return; }
@@ -619,14 +653,46 @@ async function inbound(f, reply){
   f.after(110, () => voice.play().then(() => { if (!live(f)) return; setState('speaking'); drawDeckline(f); })
     .catch(() => { if (!live(f)) return; releaseWake(f); fault(null, 'TAP TO HEAR'); S.fault.reply = reply; }));
 }
+const fillerAudio = new Audio();
+async function filler(f){                                          // the laptop is slow today: say so, the radio way
+  if (!live(f) || f.landed || document.hidden || lens.dataset.state !== 'wait') return;
+  const who = store.get('voice') || '';
+  try {
+    if (!S.fillers?.[who]){
+      const r = await fetch(`${API}/api/filler${who ? '?voice=' + encodeURIComponent(who) : ''}`, { headers: hdr(), signal: AbortSignal.timeout(8000) });
+      if (!r.ok) return;
+      (S.fillers ||= {})[who] = URL.createObjectURL(await r.blob());
+    }
+    if (!live(f) || f.landed || document.hidden || lens.dataset.state !== 'wait') return;
+    fillerAudio.src = S.fillers[who]; fillerAudio.play().catch(() => {});
+  } catch {}
+}
 function notifyAway(reply){
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   const w = S.waited.get(reply.id);
   navigator.serviceWorker?.ready.then(r => r.showNotification(`${callsign()} answered`, {
     body: `${w ? Math.round(w / 1000) + ' s · ' : ''}tap to hear`, badge: 'badge-96.png', icon: 'icon-192.png', tag: 'bb-reply' })).catch(() => {});
 }
-on(voice, 'ended', () => {
-  const f = S.voiceFlight; S.voiceFlight = null;
+function queueParts(f, reply, first){                              // part 0 is in hand; ask for part 1 while it plays
+  f.reply = reply; f.part = 0; f.total = first.total || 1; f.env = first.env;
+  f.next = f.total > 1 ? fetchPart(reply.id, 1, f.signal).catch(() => null) : null;
+  voice.src = first.url; S.voiceFlight = f;
+}
+on(voice, 'ended', async () => {
+  const f = S.voiceFlight;
+  if (live(f) && f.next && f.part + 1 < f.total){                   // more of the answer: the next part, then ask for the one after
+    const sp = await f.next;
+    if (!live(f) || S.voiceFlight !== f) return;
+    if (sp){
+      f.part++; f.env = sp.env; voice.src = sp.url;
+      f.next = f.part + 1 < f.total ? fetchPart(f.reply.id, f.part + 1, f.signal).catch(() => null) : null;
+      return voice.play().catch(() => finishVoice(f));
+    }
+  }
+  finishVoice(f);
+});
+function finishVoice(f){
+  S.voiceFlight = null;
   if (!live(f)) return;                                             // only the call that started this voice settles the glass
   cancelAnimationFrame(f.raf); f.raf = 0; f.canvas?.remove(); f.canvas = null;
   setFlood('settle'); setState('rest');
@@ -634,7 +700,7 @@ on(voice, 'ended', () => {
   f.after(10000, () => { f.end('done'); if (F === f) F = null; });   // the wake lock goes with it
   if (!S.booted) APP.after(800, () => { if (!S.booted && lens.dataset.state === 'rest') loadSky(); });   // first contact came mid-call
   if (f.kind === 'call') APP.after(750, () => yourTurn(f));         // once the blue has drained up
-});
+}
 // After home answers, the mic opens again by itself so he can talk back without
 // touching the phone (his ask, 12-05). Only after a call's answer, never a replay,
 // never while he types, and never behind another app (Android gives no mic there).
@@ -658,10 +724,10 @@ async function hear(reply){                                        // tap a repl
   const f = F; ac();
   const row = log.querySelector(`[data-id="${reply.id}"]`); row?.toggleAttribute('data-hearing', true);
   f.after(60000, () => row?.removeAttribute('data-hearing'));
-  let sp; try { sp = await fetchSpeech(reply.id, f.signal); } catch {}
+  let sp; try { sp = await fetchPart(reply.id, 0, f.signal); } catch {}
   if (!live(f)) return;
   if (!sp){ row?.removeAttribute('data-hearing'); fault(null, 'NO VOICE'); S.fault.reply = reply; return; }
-  f.env = sp.env; voice.src = sp.url; S.voiceFlight = f; setFlood('sky');
+  queueParts(f, reply, sp); setFlood('sky');
   voice.play().then(() => { if (!live(f)) return; setState('speaking'); drawDeckline(f); })
     .catch(() => { fault(null, 'TAP TO HEAR'); S.fault.reply = reply; });
   voice.addEventListener('ended', () => row?.removeAttribute('data-hearing'), { once: true });
@@ -669,16 +735,16 @@ async function hear(reply){                                        // tap a repl
 
 // Speech: fetched with the key, played from a blob URL, its loudness read from the WAV itself.
 const SPEECH = new Map();
-async function fetchSpeech(id, signal){
-  const who = store.get('voice') || '', key = `${id}|${who}`;     // one recording per answer per voice
+async function fetchPart(id, n, signal){                          // one sentence group of one answer, in his chosen voice
+  const who = store.get('voice') || '', key = `${id}|${who}|p${n}`;
   if (SPEECH.has(key)){ const v = SPEECH.get(key); SPEECH.delete(key); SPEECH.set(key, v); return v; }
-  const r = await fetch(`${API}/api/messages/${id}/speech${who ? '?voice=' + encodeURIComponent(who) : ''}`,
+  const r = await fetch(`${API}/api/messages/${id}/speech?part=${n}${who ? '&voice=' + encodeURIComponent(who) : ''}`,
     { headers: hdr(), signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
   if (!r.ok) throw new Error(`speech ${r.status}`);
   const buf = await r.arrayBuffer();
-  const v = { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), env: wavEnvelope(buf) };
+  const v = { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), env: wavEnvelope(buf), total: Number(r.headers.get('X-Parts')) || 1 };
   SPEECH.set(key, v);
-  while (SPEECH.size > 8){ const [k, old] = SPEECH.entries().next().value; if (voice.src !== old.url) URL.revokeObjectURL(old.url); SPEECH.delete(k); }
+  while (SPEECH.size > 24){ const [k, old] = SPEECH.entries().next().value; if (voice.src !== old.url) URL.revokeObjectURL(old.url); SPEECH.delete(k); }
   return v;
 }
 function wavEnvelope(buf, frameMs = 20){
@@ -701,13 +767,14 @@ function drawDeckline(f){                                          // the voice 
   if (!f.env || reduced()) return;
   const c = el('canvas', 'bb-deckline'), dpr = Math.min(2, devicePixelRatio || 1), r = glass.getBoundingClientRect();
   c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr); glass.append(c); f.canvas = c;
-  const ctx = c.getContext('2d'), w = c.width, h = c.height, y0 = h * .62, { env, frameMs } = f.env, N = 40;
+  const ctx = c.getContext('2d'), w = c.width, h = c.height, y0 = h * .62, N = 40;
   let last = 0;
   const draw = now => {
     if (f.signal.aborted || !f.canvas) return;
     f.raf = requestAnimationFrame(draw);
     if (now - last < 33) return; last = now;
-    const i0 = Math.floor(voice.currentTime * 1000 / frameMs);
+    if (!f.env) return;
+    const { env, frameMs } = f.env, i0 = Math.floor(voice.currentTime * 1000 / frameMs);
     ctx.clearRect(0, 0, w, h); ctx.beginPath(); ctx.moveTo(0, y0);
     for (let k = 0; k <= N; k++){ const d = Math.abs(k - N / 2) / (N / 2), j = Math.min(env.length - 1, i0 + Math.round(d * 12));
       ctx.lineTo(k / N * w, y0 - (env[j] || 0) * (1 - d * d) * h * .2); }
@@ -879,6 +946,30 @@ function latestChip(){
   const newest = log.querySelector('.bb-a'); if (!newest) return;
   const chip = el('button', 'bb-chip bb-boxchip', 'BLACK BOX ▸'); chip.type = 'button'; chip.dataset.box = newest.dataset.id;
   newest.querySelector('.bb-meta').append(chip);
+  const m = allMessages().find(x => x.id === +newest.dataset.id);
+  for (const [v, word] of [[1, 'GOOD COPY'], [-1, 'BAD COPY']]){    // his ratings: training data for his own model, later
+    const b = el('button', 'bb-chip bb-boxchip' + (m?.rating === v ? ' bb-rated' : ''), m?.rating === v ? word + ' ✓' : word);
+    b.type = 'button'; b.dataset.rate = v; b.dataset.id = newest.dataset.id;
+    newest.querySelector('.bb-meta').append(b);
+  }
+}
+async function rate(id, value){
+  const m = allMessages().find(x => x.id === id); if (!m) return false;
+  const next = m.rating === value ? 0 : value;                     // a second tap takes it back
+  try { await api(`/api/messages/${id}/rating`, { method: 'PUT', body: JSON.stringify({ rating: next }) }); } catch { return false; }
+  m.rating = next || null; latestChip();
+  return true;
+}
+// Saying "good copy" or "bad copy" right after an answer rates it instead of asking.
+function rateByVoice(f, text){
+  const said = text.toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
+  const value = /^(that s a |thats a )?good copy$/.test(said) ? 1 : /^(that s a |thats a )?bad copy$/.test(said) ? -1 : 0;
+  const last = value && (S.bySid.get(S.sid) || []).filter(m => m.role === 'assistant').at(-1);
+  if (!last) return false;
+  f.end('rated'); if (F === f) F = null; setFlood('none'); setState('rest');
+  rate(last.id, value).then(ok => caption(ok ? (value > 0 ? 'GOOD COPY' : 'BAD COPY') : 'NOT SAVED',
+    ok ? 'noted · it helps train your own model' : "the laptop didn't take it", 2400));
+  return true;
 }
 function markUnanswered(target){                                   // a row, or the newest question with this text
   const q = target instanceof Element ? target : [...log.querySelectorAll('.bb-q')].find(r => r.firstChild?.textContent === target);
@@ -906,6 +997,7 @@ function renderLog(){
 on(log, 'click', e => {
   const again = e.target.closest('[data-again]'); if (again){ e.stopPropagation(); return sayAgain(again.closest('.bb-q').firstChild.textContent); }   // sayAgain keeps one call at a time
   const chip = e.target.closest('[data-box]'); if (chip) return openBox(+chip.dataset.box);
+  const r = e.target.closest('[data-rate]'); if (r) return rate(+r.dataset.id, +r.dataset.rate);
   const row = e.target.closest('.bb-a'); if (!row || S.heldRow) return;
   if (getSelection()?.toString()) return;
   const m = allMessages().find(x => x.id === +row.dataset.id); if (m) hear(m);
@@ -1139,6 +1231,9 @@ async function openPretrip(){
     hear: check('VOICE-TO-TEXT'), typed: check('USE KEYBOARD MIC', '', 'Type, or talk through your keyboard\'s own mic.'),
     followup: check('MIC BACK ON', '', words('When {HOME} finishes, the mic opens again so you can just talk back. Say nothing and it closes after 30 seconds.')),
     record: check('THE RECORD'), call: check('CALLSIGN', callsign()), notify: check(words('TELL ME WHEN {HOME} ANSWERS'), ''),
+    think: check('THINK FIRST', '', words('Off: {HOME} answers straight away. On: it thinks it over first, which is slower.')),
+    learned: check(words('WHAT {HOME} LEARNED'), '', 'New things it picked up about you. It remembers only what you keep.'),
+    logs: check("WHERE IT'S KEPT", 'ON THE LAPTOP'),
     version: check('VERSION', '', 'Tap to fetch the newest version. It never reloads in the middle of a call.') };
   list.replaceChildren(...Object.values(lines));
   const btn = (li, text, fn) => { const b = el('button', 'bb-chip', text); b.type = 'button'; on(b, 'click', fn); li.querySelector('output').replaceChildren(b); };
@@ -1161,6 +1256,10 @@ async function openPretrip(){
     else btn(lines.notify, 'ASK', async () => { const p = await Notification.requestPermission(); setCheck(lines.notify, p === 'granted' ? 'ON' : 'OFF', p === 'granted'); });
   } else setCheck(lines.notify, 'NOT ON THIS PHONE', null);
   btn(lines.version, verPill.textContent, pullNewest);             // the same pill: tap fetches the newest
+  btn(lines.think, store.get('think') === '1' ? 'ON' : 'OFF', () => {
+    store.set('think', store.get('think') === '1' ? '' : '1'); lines.think.querySelector('button').textContent = store.get('think') === '1' ? 'ON' : 'OFF'; });
+  btn(lines.learned, 'OPEN ▸', openLearned);
+  api('/api/facts?status=proposed').then(list => { const b = lines.learned.querySelector('button'); if (b && list.length) b.textContent = `${list.length} NEW ▸`; }).catch(() => {});
   const p = contact(await probe());
   if (p.ok){
     setCheck(lines.contact, words(`{HOME} IS UP · ${p.ms} MS`), true);
@@ -1176,6 +1275,9 @@ async function openPretrip(){
       if (last) hear(last);
     });
     else setCheck(lines.voice, showVoice(), p.health.voice_ready);
+    setCheck(lines.logs, 'ON THE LAPTOP', true, p.health.data_dir
+      ? `${p.health.data_dir}: every talk, the voice files and the log, on the laptop's own disk. Not OneDrive, not Google.`
+      : "Every talk and the voice files stay on the laptop's own disk.");
     if (p.health.hearing) setCheck(lines.hear, 'ON THE LAPTOP', p.health.hearing_ready !== false,
       p.health.hearing_ready === false ? 'Voice to text is still warming up on the laptop.' : `Your laptop turns your voice into words (${p.health.hearing}). The recording is dropped once it's heard. Google never gets it.`);
     else setCheck(lines.hear, 'DOWN ON THE LAPTOP', false, 'This laptop server has no voice to text. Type it for now.');
@@ -1196,6 +1298,50 @@ async function openPretrip(){
   }
 }
 document.querySelectorAll('[data-pretrip]').forEach(b => on(b, 'click', openPretrip));
+
+// ── What HOME learned: it proposes, he keeps or strikes ───────
+const learnedSheet = $('#bb-learned'), factsList = $('#bb-facts');
+async function openLearned(){
+  if (!learnedSheet.open){ if (pretripSheet.open) pretripSheet.close(); learnedSheet.showModal(); }
+  factsList.replaceChildren(el('p', 'bb-detail', 'Reading from the laptop…'));
+  let facts; try { facts = await api('/api/facts?status=all'); } catch { factsList.replaceChildren(el('p', 'bb-detail', "Couldn't reach the laptop.")); return; }
+  const fresh = facts.filter(x => x.status === 'proposed'), kept = facts.filter(x => x.status === 'kept');
+  const rowsOut = [];
+  if (!fresh.length) rowsOut.push(el('p', 'bb-detail', words('Nothing new. {HOME} looks over what you said once a night, or tap below.')));
+  for (const fact of fresh){
+    const li = el('li', 'bb-fact'), text = el('p', '', fact.text), two = el('div', 'bb-row2');
+    const keep = el('button', 'bb-chip bb-keep', 'KEEP'), strike = el('button', 'bb-chip', 'STRIKE');
+    keep.type = strike.type = 'button';
+    on(text, 'click', () => {                                      // fix the words before keeping it
+      const input = el('input', 'bb-rename'); input.value = text.textContent; input.maxLength = 240;
+      text.replaceWith(input); input.focus();
+      input.addEventListener('blur', () => { text.textContent = input.value.trim() || text.textContent; input.replaceWith(text); }, { once: true });
+    });
+    on(keep, 'click', () => decide(fact.id, 'kept', li.querySelector('input')?.value || text.textContent));
+    on(strike, 'click', () => decide(fact.id, 'struck'));
+    two.append(keep, strike); li.append(text, two); rowsOut.push(li);
+  }
+  if (kept.length){
+    rowsOut.push(el('h4', '', `KEPT · ${kept.length}`));
+    for (const fact of kept){
+      const li = el('li', 'bb-fact kept'), strike = el('button', 'bb-chip', 'FORGET'); strike.type = 'button';
+      on(strike, 'click', () => decide(fact.id, 'struck'));
+      li.append(el('p', '', fact.text), strike); rowsOut.push(li);
+    }
+  }
+  factsList.replaceChildren(...rowsOut);
+}
+async function decide(id, status, text){
+  try { await api(`/api/facts/${id}`, { method: 'PUT', body: JSON.stringify({ status, ...(text ? { text } : {}) }) }); } catch {}
+  openLearned();
+}
+on($('#bb-learnnow'), 'click', async () => {
+  const b = $('#bb-learnnow'); b.textContent = 'LISTENING BACK…';
+  try { const r = await api('/api/facts/learn', { method: 'POST', body: '{}' }); b.textContent = r.proposed ? `${r.proposed} NEW` : 'NOTHING NEW'; }
+  catch { b.textContent = "COULDN'T REACH THE LAPTOP"; }
+  APP.after(2500, () => { b.textContent = "LEARN FROM WHAT I'VE SAID"; });
+  openLearned();
+});
 
 // ── Pairing and reset ─────────────────────────────────────────
 function safeApi(u){
