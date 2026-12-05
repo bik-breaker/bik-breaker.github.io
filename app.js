@@ -4,7 +4,7 @@
 'use strict';
 
 // ── Constants and the app-wide harness ────────────────────────
-const SILENCE_MS = 1800, TAP_MS = 350, COPY_CAP = 20000, LOCK_IDLE = 8000, PING_MS = 3000, PING_TO = 4000,
+const SILENCE_MS = 1800, TAP_MS = 350, COPY_CAP = 20000, LOCK_IDLE = 30000, PING_MS = 3000, PING_TO = 4000,
       PROBE_TO = 6000, FAST_REJECT = 1500, SCRUB_MS = 1200, BOX_HOLD = 600, AWAY_MS = 120000, COLD_GAP = 30 * 60e3;
 const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;     // read live, every use
 const buzz = p => { if (!document.hidden) try { navigator.vibrate?.(p); } catch {} };
@@ -28,10 +28,13 @@ const store = {
 let API = store.get('api') || '', TOKEN = store.get('token') || '';
 const callsign = () => (store.get('callsign') || 'HOME').toUpperCase();
 const followUp = () => store.get('followup') !== '0';
+// Which voice reads the answers: the laptop's default (Onyx) unless he picked another
+// in PRE-TRIP (12-05, Heart for a female voice). Only names the laptop listed are kept.
+const voiceOf = h => { const v = store.get('voice'); return v && (h?.voices || [v]).includes(v) ? v : (h?.voice || ''); };
 // The build THIS page runs. sw.js carries the same string as its VERSION and the two
 // are bumped together (as Dispatch does, card #541): a page whose BUILD is behind its
 // worker's VERSION is old, and the version pill in the top bar says so.
-const BUILD = 'breaker-shell-v3';
+const BUILD = 'breaker-shell-v4';
 const CHECK_EVERY_MS = 5 * 60000;              // the mic opens again after an answer (on unless he turns it off)
 const words = s => s.replaceAll('{HOME}', callsign()).replaceAll('{home}', callsign().toLowerCase());
 const hdr = (h = {}) => ({ ...h, Authorization: `Bearer ${TOKEN}` });
@@ -306,6 +309,7 @@ async function openMic(f){
   f.rec.ondataavailable = e => e.data.size && f.chunks.push(e.data);
   f.rec.onstop = () => fireMicEnded(f);
   f.rec.start(250); f.startedAt = Date.now();
+  holdWake(f);                                                       // a hot mic waits up to 30 s: the screen must not sleep under it
   f.after(110000, () => endTake(f));                                // the laptop hears up to 2 minutes
   setFlood('gold');
   setState(f.locked ? 'locked' : 'hot'); led('hot'); buzz([12]);
@@ -494,11 +498,13 @@ function ping(f, t, ok){
 }
 async function holdWake(f){
   f.wantsLock = true;
+  if (f.lock || f.lockAsk) return;                                  // one lock per call, from the open mic to the answer
+  f.lockAsk = true;
   try {
     const lock = await navigator.wakeLock?.request('screen'); if (!lock) return;
     if (!f.wantsLock){ lock.release().catch(() => {}); return; }
     f.lock = lock; lock.addEventListener('release', () => { if (f.lock === lock) f.lock = null; });   // hidden: Chrome drops it
-  } catch {}
+  } catch {} finally { f.lockAsk = false; }
 }
 function releaseWake(f){ f.wantsLock = false; f.lock?.release().catch(() => {}); f.lock = null; }
 async function afterNetFail(f, firstWait = 5, resumed = false){
@@ -664,12 +670,14 @@ async function hear(reply){                                        // tap a repl
 // Speech: fetched with the key, played from a blob URL, its loudness read from the WAV itself.
 const SPEECH = new Map();
 async function fetchSpeech(id, signal){
-  if (SPEECH.has(id)){ const v = SPEECH.get(id); SPEECH.delete(id); SPEECH.set(id, v); return v; }
-  const r = await fetch(`${API}/api/messages/${id}/speech`, { headers: hdr(), signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
+  const who = store.get('voice') || '', key = `${id}|${who}`;     // one recording per answer per voice
+  if (SPEECH.has(key)){ const v = SPEECH.get(key); SPEECH.delete(key); SPEECH.set(key, v); return v; }
+  const r = await fetch(`${API}/api/messages/${id}/speech${who ? '?voice=' + encodeURIComponent(who) : ''}`,
+    { headers: hdr(), signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
   if (!r.ok) throw new Error(`speech ${r.status}`);
   const buf = await r.arrayBuffer();
   const v = { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), env: wavEnvelope(buf) };
-  SPEECH.set(id, v);
+  SPEECH.set(key, v);
   while (SPEECH.size > 8){ const [k, old] = SPEECH.entries().next().value; if (voice.src !== old.url) URL.revokeObjectURL(old.url); SPEECH.delete(k); }
   return v;
 }
@@ -1125,10 +1133,11 @@ async function openPretrip(){
     list.replaceChildren(check('PAIRING', 'NOT PAIRED', 'On the Mac, open the setup code for bik-breaker and scan it with this phone\'s camera. The key stays on this phone and the laptop.'));
     list.firstChild.toggleAttribute('data-bad', true); return;
   }
-  const lines = { contact: check('CONTACT'), key: check('KEY'), model: check('MODEL'), voice: check('VOICE'),
+  const lines = { contact: check('CONTACT'), key: check('KEY'), model: check('MODEL'),
+    voice: check('VOICE', '', 'Tap to switch between Onyx (male) and Heart (female). Your last answer plays in the new voice.'),
     mic: check('TEST MIC', '', 'Asks for the mic here, so the permission sheet never cuts off a call.'),
     hear: check('VOICE-TO-TEXT'), typed: check('USE KEYBOARD MIC', '', 'Type, or talk through your keyboard\'s own mic.'),
-    followup: check('MIC BACK ON', '', words('When {HOME} finishes, the mic opens again so you can just talk back. Say nothing and it closes in 8 seconds.')),
+    followup: check('MIC BACK ON', '', words('When {HOME} finishes, the mic opens again so you can just talk back. Say nothing and it closes after 30 seconds.')),
     record: check('THE RECORD'), call: check('CALLSIGN', callsign()), notify: check(words('TELL ME WHEN {HOME} ANSWERS'), ''),
     version: check('VERSION', '', 'Tap to fetch the newest version. It never reloads in the middle of a call.') };
   list.replaceChildren(...Object.values(lines));
@@ -1156,7 +1165,17 @@ async function openPretrip(){
   if (p.ok){
     setCheck(lines.contact, words(`{HOME} IS UP · ${p.ms} MS`), true);
     setCheck(lines.model, (p.health.model || '—').toUpperCase(), true);
-    setCheck(lines.voice, `${(p.health.voice || '').replace(/^am_|^af_/, '').toUpperCase()} · ${p.health.voice_ready ? 'READY' : 'WARMING UP'}`, p.health.voice_ready);
+    const voices = p.health.voices?.length ? p.health.voices : [p.health.voice];
+    const named = v => (v || '').replace(/^a[mf]_/, '').toUpperCase() + (/^af_/.test(v) ? ' ♀' : /^am_/.test(v) ? ' ♂' : '');
+    const showVoice = () => `${named(voiceOf(p.health))} · ${p.health.voice_ready ? 'READY' : 'WARMING UP'}`;
+    if (voices.length > 1) btn(lines.voice, showVoice(), () => {        // tap: the next voice, and his last answer in it
+      const next = voices[(voices.indexOf(voiceOf(p.health)) + 1) % voices.length];
+      store.set('voice', next === p.health.voice ? '' : next);
+      lines.voice.querySelector('button').textContent = showVoice();
+      const last = S.lastReply || allAnswers().at(-1);
+      if (last) hear(last);
+    });
+    else setCheck(lines.voice, showVoice(), p.health.voice_ready);
     if (p.health.hearing) setCheck(lines.hear, 'ON THE LAPTOP', p.health.hearing_ready !== false,
       p.health.hearing_ready === false ? 'Voice to text is still warming up on the laptop.' : `Your laptop turns your voice into words (${p.health.hearing}). The recording is dropped once it's heard. Google never gets it.`);
     else setCheck(lines.hear, 'DOWN ON THE LAPTOP', false, 'This laptop server has no voice to text. Type it for now.');

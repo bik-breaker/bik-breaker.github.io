@@ -1,6 +1,6 @@
 // bik-breaker offline shell. Bump VERSION on every change, or the phone keeps the old copy.
 // The API is never cached: every cross-origin request (the laptop) is left alone.
-const VERSION = 'breaker-shell-v3';                               // app.js BUILD carries the same string: bump both together
+const VERSION = 'breaker-shell-v4';                               // app.js BUILD carries the same string: bump both together
 const SHELL = ['./', 'index.html', 'app.js', 'app.css', 'manifest.webmanifest', 'visor.webp',
   'icon-192.png', 'icon-512.png', 'maskable-192.png', 'maskable-512.png', 'badge-96.png', 'favicon.png', 'apple-touch-icon.png'];
 
