@@ -27,6 +27,7 @@ const store = {
 };
 let API = store.get('api') || '', TOKEN = store.get('token') || '';
 const callsign = () => (store.get('callsign') || 'HOME').toUpperCase();
+const followUp = () => store.get('followup') !== '0';              // the mic opens again after an answer (on unless he turns it off)
 const words = s => s.replaceAll('{HOME}', callsign()).replaceAll('{home}', callsign().toLowerCase());
 const hdr = (h = {}) => ({ ...h, Authorization: `Bearer ${TOKEN}` });
 async function api(path, opts = {}){
@@ -275,7 +276,7 @@ function startCall(heldSince = Date.now()){
 }
 function lockMic(f){ f.locked = true; buzz([12, 40, 12]); lens.toggleAttribute('data-locked', true); lens.setAttribute('aria-pressed', 'true');
   if (lens.dataset.state === 'hot') setState('locked');            // LOCKED shows only once the mic is really open
-  f.idle = f.after(LOCK_IDLE, () => { if (!f.spoke) scratch(f, "DIDN'T CATCH THAT", 'Nothing was sent.'); }); }
+  f.idle = f.after(LOCK_IDLE, () => { if (!f.spoke) f.auto ? scratch(f, 'READY', 'mic closed · tap to talk') : scratch(f, "DIDN'T CATCH THAT", 'Nothing was sent.'); }); }
 function scratch(f, word, line){
   if (f && f !== F){ f.end('old'); return; }                         // an old call never takes the glass
   f?.end('scratch'); if (f === F) F = null;
@@ -291,6 +292,7 @@ async function openMic(f){
     f.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
   } catch (e) {
     if (f.signal.aborted) return;
+    if (f.auto){ f.end('your turn refused'); if (F === f) F = null; setFlood('none'); return setState('rest'); }   // no fault for a mic he didn't ask for
     return e.name === 'NotAllowedError' || e.name === 'SecurityError' ? micOff(f) : scratch(f, "DIDN'T CATCH THAT", 'The mic would not open. Nothing was sent.');
   }
   if (f.signal.aborted){ f.stream.getTracks().forEach(t => t.stop()); f.stream = null; return; }
@@ -302,6 +304,7 @@ async function openMic(f){
   f.after(110000, () => endTake(f));                                // the laptop hears up to 2 minutes
   setFlood('gold');
   setState(f.locked ? 'locked' : 'hot'); led('hot'); buzz([12]);
+  if (f.auto) sub('your turn · just talk');
   if (f.tapSend){ f.tapSend = false; return endTake(f); }          // he tapped again before the mic opened
   if (f.released) return endTake(f);
   level(f);
@@ -619,7 +622,19 @@ on(voice, 'ended', () => {
   f.after(700, () => { if (lens.dataset.flood === 'settle') setFlood('none'); });   // blue has drained up: clear the glass
   f.after(10000, () => { f.end('done'); if (F === f) F = null; });   // the wake lock goes with it
   if (!S.booted) APP.after(800, () => { if (!S.booted && lens.dataset.state === 'rest') loadSky(); });   // first contact came mid-call
+  if (f.kind === 'call') APP.after(750, () => yourTurn(f));         // once the blue has drained up
 });
+// After home answers, the mic opens again by itself so he can talk back without
+// touching the phone (his ask, 12-05). Only after a call's answer, never a replay,
+// never while he types, and never behind another app (Android gives no mic there).
+// Silence closes it after LOCK_IDLE; the fuse sends what he says, as a tap-lock does.
+function yourTurn(prev){
+  if (!followUp() || S.typed || document.hidden || F !== prev || lens.dataset.state !== 'rest') return;
+  prev.end('your turn'); const f = F = newFlight('call'); f.auto = true; f.downAt = 0;
+  setState('opening'); led('opening'); ac();
+  lockMic(f);
+  openMic(f);
+}
 function hushVoice(){                                              // stop home mid-sentence and go back to rest
   stopVoice();
   if (['speaking', 'inbound'].includes(lens.dataset.state)){ F?.end('hush'); F = null; setFlood('none'); setState('rest'); }
@@ -1108,6 +1123,7 @@ async function openPretrip(){
   const lines = { contact: check('CONTACT'), key: check('KEY'), model: check('MODEL'), voice: check('VOICE'),
     mic: check('TEST MIC', '', 'Asks for the mic here, so the permission sheet never cuts off a call.'),
     hear: check('VOICE-TO-TEXT'), typed: check('USE KEYBOARD MIC', '', 'Type, or talk through your keyboard\'s own mic.'),
+    followup: check('MIC BACK ON', '', words('When {HOME} finishes, the mic opens again so you can just talk back. Say nothing and it closes in 8 seconds.')),
     record: check('THE RECORD'), call: check('CALLSIGN', callsign()), notify: check(words('TELL ME WHEN {HOME} ANSWERS'), ''),
     version: check('VERSION') };
   list.replaceChildren(...Object.values(lines));
@@ -1117,6 +1133,7 @@ async function openPretrip(){
     catch { setCheck(lines.mic, 'MIC OFF', false, "Lock icon → Permissions → Microphone."); }
   });
   btn(lines.typed, S.typed ? 'ON' : 'OFF', () => { setTyped(!S.typed); lines.typed.querySelector('button').textContent = S.typed ? 'ON' : 'OFF'; });
+  btn(lines.followup, followUp() ? 'ON' : 'OFF', () => { store.set('followup', followUp() ? '0' : '1'); lines.followup.querySelector('button').textContent = followUp() ? 'ON' : 'OFF'; });
   btn(lines.call, callsign(), () => {
     const input = el('input', 'bb-rename'); input.value = callsign(); input.maxLength = 12;
     lines.call.querySelector('output').replaceChildren(input); input.focus(); input.select();
