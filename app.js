@@ -931,7 +931,7 @@ function settleUser(u){
   const pend = log.querySelector('.bb-q[data-pending]'); if (pend){ pend.dataset.id = u.id; pend.removeAttribute('data-pending'); }
 }
 function metaText(m){
-  const parts = [`${callsign()} · ${m.ms != null ? Math.round(m.ms / 1000) + ' S' : '—'}`];
+  const parts = [`${callsign()} · ${m.model === 'guide' ? 'INTERVIEW' : m.ms != null ? Math.round(m.ms / 1000) + ' S' : '—'}`];
   if (S.coldStart.has(m.id)) parts.push('COLD START');
   if (S.away.has(m.id)) parts.push('ANSWERED WHILE YOU WERE AWAY');
   return parts.join(' · ');
@@ -1098,7 +1098,7 @@ async function fillCard(li){
     card.querySelector('.bb-cardmain').append(mini);
   }
 }
-function openSorties(){ if (isInner()) return; renderSorties(); sortiesSheet.showModal(); }
+function openSorties(){ if (isInner()) return; renderSorties(); loadGuides(); sortiesSheet.showModal(); }
 async function pickSortie(sid){
   if (['wait', 'copying', 'inbound', 'hot', 'locked', 'opening'].includes(lens.dataset.state)) return;
   S.sid = sid; hushVoice();
@@ -1108,6 +1108,54 @@ async function pickSortie(sid){
   if (lens.dataset.state === 'rest') stateWords();
 }
 function newSortie(){ pickSortie(null); }
+
+// ── INTERVIEWS: {HOME} leads, one question at a time, and he talks ──
+// The laptop keeps the list and what's been asked; a second sortie on a guide picks
+// up where the last one stopped. What he says is learned like any talk: nothing is
+// kept without his KEEP.
+async function loadGuides(){
+  try { S.guides = await api('/api/guides'); } catch {}             // an older laptop has none: the drawer stays hidden
+  renderGuides();
+}
+function renderGuides(){
+  for (const box of document.querySelectorAll('[data-guides]')){
+    box.hidden = !S.guides?.length;
+    box.querySelector('summary span').textContent = words('{HOME} asks · you talk');
+    box.querySelector('ol').replaceChildren(...(S.guides || []).map(g => {
+      const b = el('button', 'bb-guide'); b.type = 'button'; b.dataset.guide = g.id;
+      b.append(el('b', '', g.title), el('span', '', g.left ? `${g.left} of ${g.questions} questions to go` : 'every question asked · keep talking'));
+      const li = el('li'); li.append(b); return li;
+    }));
+  }
+}
+async function startInterview(id){
+  if (S.starting || lens.dataset.state !== 'rest') return;
+  S.starting = true; buzz([8]);
+  try {
+    const s = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ guide: id }) });
+    S.bySid.set(s.id, []); S.sessions.unshift({ ...s, count: 0 });
+    await pickSortie(s.id);
+    const who = store.get('voice') || '';
+    const r = await api(`/api/sessions/${s.id}/open`, { method: 'POST', body: JSON.stringify(who ? { voice: who } : {}) });
+    storeReply(r.reply);
+    if (S.sid !== s.id) return;                                     // he went to another sortie meanwhile
+    renderLog(); homeAsks(r.reply);
+  } catch { caption('NO INTERVIEW', "The laptop didn't start it. Is it up?", 2400, 'caution'); }
+  finally { S.starting = false; loadGuides(); }
+}
+async function homeAsks(reply){                                    // its first question, spoken; then the mic opens, as after any answer
+  if (lens.dataset.state !== 'rest') return;
+  stopVoice(); F?.end('home asks'); const f = F = newFlight('call'); ac();
+  let sp; try { sp = await fetchPart(reply.id, 0, f.signal); } catch {}
+  if (!live(f)) return;
+  if (!sp){ fault(null, 'NO VOICE'); S.fault.reply = reply; return; }
+  queueParts(f, reply, sp); setFlood('sky'); doubleClick();
+  f.after(110, () => voice.play().then(() => { if (!live(f)) return; setState('speaking'); drawDeckline(f); })
+    .catch(() => { if (!live(f)) return; fault(null, 'TAP TO HEAR'); S.fault.reply = reply; }));
+}
+document.querySelectorAll('[data-guides]').forEach(box => on(box, 'click', e => {
+  const b = e.target.closest('[data-guide]'); if (b) startInterview(b.dataset.guide);
+}));
 for (const list of document.querySelectorAll('[data-cards]')) cardEvents(list);
 function cardEvents(list){
   let hold = null;
@@ -1333,7 +1381,8 @@ async function openLearned(){
     });
     on(keep, 'click', () => decide(fact.id, 'kept', li.querySelector('input')?.value || text.textContent));
     on(strike, 'click', () => decide(fact.id, 'struck'));
-    two.append(keep, strike); li.append(text, two); rowsOut.push(li);
+    const quote = fact.quote ? el('small', 'bb-quote', `you said: “${fact.quote}”`) : null;   // the words it came from
+    two.append(keep, strike); li.append(...[text, quote, two].filter(Boolean)); rowsOut.push(li);
   }
   if (kept.length){
     rowsOut.push(el('h4', '', `KEPT · ${kept.length}`));
@@ -1520,7 +1569,7 @@ async function loadSkyOnce(){
     try { const m = await api(`/api/sessions/${s.id}/messages`); S.bySid.set(s.id, m); answers += m.filter(x => x.role === 'assistant').length; fetches++; } catch { break; }
   }
   S.sid = sessions[0]?.id ?? null;
-  learn(); SKY.render(true); renderLog(); renderSorties();
+  learn(); SKY.render(true); renderLog(); renderSorties(); loadGuides();
   const msgs = S.sid ? S.bySid.get(S.sid) || [] : [], last = msgs.at(-1);
   if (last?.role === 'user' && !last.error){                       // the last question never got its answer here
     const r = await reconcile(S.sid, last.content).catch(() => null);

@@ -290,6 +290,22 @@ button{ font:inherit; color:inherit; }
 .bb-cardmain svg path{ fill:none; stroke:rgb(170 215 236/.3); stroke-width:1; }
 .bb-cardmain svg circle{ fill:var(--bb-sky); }
 .bb-pencil{ margin-right:10px; }
+/* INTERVIEWS: HOME leads. Gold, so it reads apart from the sorties he started. */
+.bb-guides{ margin:12px 0 0; }
+.bb-guides > summary{ list-style:none; cursor:pointer; display:flex; align-items:center; gap:10px; min-height:52px; padding:0 14px;
+  border-radius:12px; corner-shape:squircle; font:800 18px/1 var(--bb-cond); letter-spacing:.08em; color:var(--bb-champ);
+  box-shadow:inset 0 0 0 2px rgb(244 222 169/.4); }
+.bb-guides > summary::-webkit-details-marker{ display:none; }
+.bb-guides > summary span{ flex:1; font:500 15px/1.2 var(--bb-sans); letter-spacing:0; color:var(--bb-dim); }
+.bb-guides > summary::after{ content:'▸'; font-size:16px; transition:rotate .2s; }
+.bb-guides[open] > summary::after{ rotate:90deg; }
+.bb-guides ol{ list-style:none; margin:10px 0 0; padding:0; display:flex; flex-direction:column; gap:8px; }
+.bb-guide{ all:unset; box-sizing:border-box; display:grid; gap:4px; width:100%; min-height:60px; padding:10px 14px; cursor:pointer;
+  border-radius:12px; corner-shape:squircle; background:rgb(244 222 169/.07); box-shadow:inset 3px 0 0 var(--bb-gold); }
+.bb-guide b{ font:700 19px/1.2 var(--bb-sans); color:var(--bb-ink); }
+.bb-guide span{ font:500 15px/1.2 var(--bb-sans); color:var(--bb-dim); }
+.bb-guide:active{ background:rgb(244 222 169/.16); }
+.bb-guide:focus-visible,.bb-guides > summary:focus-visible{ outline:2px solid var(--bb-rim); outline-offset:3px; }
 .bb-rename{ box-sizing:border-box; width:100%; min-height:44px; padding:8px 10px; border-radius:8px; border:1px solid var(--bb-rim);
   background:var(--bb-navy); color:var(--bb-ink); font:700 20px/1.2 var(--bb-sans); user-select:text; }
 .bb-scrubbar{ position:absolute; left:0; right:0; bottom:0; height:4px; background:var(--bb-warn); transform-origin:left; scale:0 1; }
@@ -344,6 +360,7 @@ button{ font:inherit; color:inherit; }
 .bb-fact .bb-chip{ flex:1; }
 .bb-fact .bb-keep{ color:var(--bb-navy); background:var(--bb-champ); }
 .bb-fact.kept p{ color:var(--bb-mid); font-weight:500; }
+.bb-quote{ font:500 15px/1.4 var(--bb-sans); color:var(--bb-dim); font-style:italic; user-select:text; -webkit-user-select:text; }
 .bb-facts h4{ margin:10px 0 0; font:800 16px/1 var(--bb-cond); letter-spacing:.1em; color:var(--bb-mid); }
 .bb-learnnow{ width:100%; }
 .bb-rated{ color:var(--bb-sky); }
@@ -356,6 +373,8 @@ button{ font:inherit; color:inherit; }
   .bb-rail{ grid-area:rail; display:flex; flex-direction:column; gap:10px; min-height:0; }
   .bb-rail .bb-cards{ flex:1; min-height:0; overflow-y:auto; margin:0; scrollbar-width:none; }
   .bb-railfoot{ display:flex; flex-direction:column; gap:10px; }
+  .bb-rail .bb-guides{ margin:0; }
+  .bb-rail .bb-guides ol{ max-height:42vh; overflow-y:auto; scrollbar-width:none; }
   .bb-lens{ width:min(100%,760px); justify-self:center; padding-bottom:3cqi; }
   .bb-visor-box{ --bb-aspect:2.4; --bb-R:35.83cqw; --bb-span:68.2deg; --bb-Rk:.86;
     width:min(100%, calc(34cqh * 2.4)); }
