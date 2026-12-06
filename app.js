@@ -34,7 +34,7 @@ const voiceOf = h => { const v = store.get('voice'); return v && (h?.voices || [
 // The build THIS page runs. sw.js carries the same string as its VERSION and the two
 // are bumped together (as Dispatch does, card #541): a page whose BUILD is behind its
 // worker's VERSION is old, and the version pill in the top bar says so.
-const BUILD = 'breaker-shell-v6';
+const BUILD = 'breaker-shell-v7';
 const CHECK_EVERY_MS = 5 * 60000;              // the mic opens again after an answer (on unless he turns it off)
 const words = s => s.replaceAll('{HOME}', callsign()).replaceAll('{home}', callsign().toLowerCase());
 const hdr = (h = {}) => ({ ...h, Authorization: `Bearer ${TOKEN}` });
@@ -74,7 +74,6 @@ function newFlight(kind){
   f.clear = id => { clearTimeout(id); f.timers.delete(id); };
   f.anim = a => { f.anims.add(a); a.finished.then(() => f.anims.delete(a), () => {}); return a; };
   f.end = why => { if (ctl.signal.aborted) return; ctl.abort(why);
-    if (f === F) try { fillerAudio.pause(); } catch {}             // "Copy that" ends with the call that asked for it
     f.timers.forEach(clearTimeout); f.timers.clear();
     f.anims.forEach(a => a.cancel()); f.anims.clear();             // cancel = land on the inline truth
     cancelAnimationFrame(f.raf); f.raf = 0;
@@ -279,7 +278,6 @@ on(lens, 'keyup', e => { if (e.key === ' ' || e.key === 'Enter'){ e.preventDefau
 
 function startCall(heldSince = Date.now()){
   if (!API || !TOKEN) return fault(null, 'NOT PAIRED', 'new');
-  try { fillerAudio.pause(); } catch {}                            // never into an open mic
   F?.end('new call'); F = newFlight('call'); F.downAt = heldSince;
   S.fault = null; lens.removeAttribute('data-fault'); action.hidden = true;
   setState('opening'); led('opening'); ac();                        // unlock audio inside the gesture
@@ -451,7 +449,6 @@ async function send(f, text, heard){
   addRow({ role: 'user', content: f.sent }, { fresh: true });
   f.scale = scaleMs(); paintScale(f); subAtSend(f);
   startArm(f); tick(f); heartbeat(f); holdWake(f);
-  f.after(2500, () => filler(f));                                  // a slow answer gets "Copy that. Give me a second."
   leaveIt.hidden = true;
   let res, body = {};
   try {
@@ -658,23 +655,8 @@ async function inbound(f, reply){
     artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] }); } catch {}   // never the reply text
   if (document.hidden){ trip(f, 'away', reply); f.deferred = { reply, at: Date.now() }; notifyAway(reply); return; }
   doubleClick();
-  try { fillerAudio.pause(); } catch {}                            // the real answer wins, the moment its voice starts
   f.after(110, () => voice.play().then(() => { f.soundAt = Date.now(); trip(f, 'ok', reply); if (!live(f)) return; setState('speaking'); drawDeckline(f); })
     .catch(() => { trip(f, 'tap to hear', reply); if (!live(f)) return; releaseWake(f); fault(null, 'TAP TO HEAR'); S.fault.reply = reply; }));
-}
-const fillerAudio = new Audio();
-async function filler(f){                                          // the laptop is slow today: say so, the radio way
-  if (!live(f) || f.landed || document.hidden || lens.dataset.state !== 'wait') return;
-  const who = store.get('voice') || '';
-  try {
-    if (!S.fillers?.[who]){
-      const r = await fetch(`${API}/api/filler${who ? '?voice=' + encodeURIComponent(who) : ''}`, { headers: hdr(), signal: AbortSignal.timeout(8000) });
-      if (!r.ok) return;
-      (S.fillers ||= {})[who] = URL.createObjectURL(await r.blob());
-    }
-    if (!live(f) || f.landed || document.hidden || lens.dataset.state !== 'wait') return;
-    fillerAudio.src = S.fillers[who]; fillerAudio.play().then(() => { f.fillerPlayed = true; }, () => {});
-  } catch {}
 }
 function notifyAway(reply){
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
@@ -1071,7 +1053,7 @@ function trip(f, outcome, reply){
     screen: isInner() ? 'inner' : 'cover', open_ms: f.auto || !f.downAt ? null : d(f.downAt, f.startedAt),
     talk_ms: d(f.startedAt, f.endAt), hear_ms: d(f.endAt, f.heardAt), pieces: f.heard?.pieces ?? null, hear_server_ms: f.heard?.ms ?? null,
     say_ms: d(f.sentAt, f.repliedAt), model_ms: reply?.ms ?? null, voice_ms: d(f.repliedAt, f.soundAt),
-    dead_air_ms: d(f.endAt, f.soundAt), filler: !!f.fillerPlayed,
+    dead_air_ms: d(f.endAt, f.soundAt),
     net: c.effectiveType || null, rtt: c.rtt ?? null, downlink: c.downlink ?? null, online: navigator.onLine };
   let q = []; try { q = JSON.parse(store.get(TRIPQ) || '[]'); } catch {}
   store.set(TRIPQ, JSON.stringify([...q, rec].slice(-50)));
